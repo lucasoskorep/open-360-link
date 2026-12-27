@@ -68,6 +68,18 @@ public final class PreviewFrameBuffer: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Directly exposes a pre-blitted ring texture without creating an extra blit command buffer.
+    public func publishDirect(texture: MTLTexture) {
+        let w = texture.width
+        let h = texture.height
+        let fmt = texture.pixelFormat
+        lock.lock()
+        currentTexture = texture
+        currentAspect = h > 0 ? CGFloat(w) / CGFloat(h) : (16.0 / 9.0)
+        isSingleChannel = Self.isGrayscaleFormat(fmt)
+        lock.unlock()
+    }
+
     public func clear() {
         lock.lock()
         currentTexture = nil

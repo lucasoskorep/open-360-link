@@ -864,4 +864,135 @@ final class VideoEngineTests: XCTestCase {
             XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame \(idx) alpha out of [0,1]")
         }
     }
+
+    func testGPUTensorPackMatchesExpectedNCHWFloat16() throws {
+        let pipeline = try makePipeline()
+        let w = 4
+        let h = 2
+        var rgba = [UInt16](repeating: 0, count: w * h * 4)
+        var expectedR = [Float]()
+        var expectedG = [Float]()
+        var expectedB = [Float]()
+        let oneF16 = Float16(1.0).bitPattern
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let r = Float(x) / Float(w - 1)
+                let g = Float(y) / Float(h - 1)
+                let b = Float(i) / Float(w * h - 1)
+                rgba[i * 4] = Float16(r).bitPattern
+                rgba[i * 4 + 1] = Float16(g).bitPattern
+                rgba[i * 4 + 2] = Float16(b).bitPattern
+                rgba[i * 4 + 3] = oneF16
+                expectedR.append(r)
+                expectedG.append(g)
+                expectedB.append(b)
+            }
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let tex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        rgba.withUnsafeBytes {
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 8)
+        }
+
+        let packed = try pipeline.runRGBAToNCHWFloat16(source: tex, width: w, height: h)
+        let plane = w * h
+        XCTAssertEqual(packed.count, plane * 3)
+        for i in 0..<plane {
+            XCTAssertEqual(Float(Float16(bitPattern: packed[i])), expectedR[i], accuracy: 0.004, "R F16 mismatch at \(i)")
+            XCTAssertEqual(Float(Float16(bitPattern: packed[plane + i])), expectedG[i], accuracy: 0.004, "G F16 mismatch at \(i)")
+            XCTAssertEqual(Float(Float16(bitPattern: packed[plane * 2 + i])), expectedB[i], accuracy: 0.004, "B F16 mismatch at \(i)")
+        }
+    }
+
+    func testPipelinedDoubleBufferedProcessingCompletesAllFramesInOrder() throws {
+        guard MattingEngineChoice.hybridRVMVisionFG.isAvailable else {
+            throw XCTSkip("Hybrid R×FG unavailable on this macOS / missing RVM 960x540 model")
+        }
+
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 1280, height: 720)
+        let cfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .hybridRVMVisionFG,
+            backgroundStyle: .depthBokeh,
+            blurIntensity: 0.78,
+            guidedFilterEnabled: true,
+            temporalEMAEnabled: true,
+            spillRemovalEnabled: true,
+            comparisonMode: .processed
+        )
+
+        final class Collector: @unchecked Sendable {
+            let lock = NSLock()
+            var errors: [Error] = []
+            var count = 0
+            var storageModes: [MTLStorageMode] = []
+            var hadPixelBuffers: [Bool] = []
+        }
+
+        let collector = Collector()
+        let group = DispatchGroup()
+        for idx in 0..<8 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            group.enter()
+            try pipeline.processPixelBufferPipelined(
+                pb,
+                config: cfg,
+                presentationTime: CMTime(value: Int64(idx), timescale: 60)
+            ) { result in
+                collector.lock.lock()
+                switch result {
+                case .success(let out):
+                    collector.count += 1
+                    collector.storageModes.append(out.texture.storageMode)
+                    collector.hadPixelBuffers.append(out.pixelBuffer != nil)
+                case .failure(let err):
+                    collector.errors.append(err)
+                }
+                collector.lock.unlock()
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 30.0), .success, "Timed out waiting for pipelined frames")
+        XCTAssertTrue(collector.errors.isEmpty, "Unexpected pipelined errors: \(collector.errors)")
+        XCTAssertEqual(collector.count, 8)
+        XCTAssertTrue(collector.storageModes.allSatisfy { $0 == .shared })
+        XCTAssertTrue(collector.hadPixelBuffers.allSatisfy { $0 })
+
+        // Verify reset drains cleanly and post-reset pipelined frames succeed
+        pipeline.resetState()
+        let group2 = DispatchGroup()
+        let postCollector = Collector()
+        for idx in 8..<10 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            group2.enter()
+            try pipeline.processPixelBufferPipelined(
+                pb,
+                config: cfg,
+                presentationTime: CMTime(value: Int64(idx), timescale: 60)
+            ) { result in
+                postCollector.lock.lock()
+                switch result {
+                case .success(let out):
+                    postCollector.count += 1
+                    postCollector.storageModes.append(out.texture.storageMode)
+                    postCollector.hadPixelBuffers.append(out.pixelBuffer != nil)
+                case .failure(let err):
+                    postCollector.errors.append(err)
+                }
+                postCollector.lock.unlock()
+                group2.leave()
+            }
+        }
+        XCTAssertEqual(group2.wait(timeout: .now() + 30.0), .success, "Timed out waiting for post-reset pipelined frames")
+        XCTAssertTrue(postCollector.errors.isEmpty)
+        XCTAssertEqual(postCollector.count, 2)
+        XCTAssertTrue(postCollector.storageModes.allSatisfy { $0 == .shared })
+        XCTAssertTrue(postCollector.hadPixelBuffers.allSatisfy { $0 })
+    }
 }

@@ -926,9 +926,44 @@ func runCLI() async throws {
         pipeline.resetState()
         let pCfg = cfg.makePipelineConfig()
 
+        // Pass 1: Tight uninterrupted timing burst (no CPU QualityMetrics interleaved)
+        // to measure true real-time GPU/ANE throughput without inter-frame power gating.
         var totalTimes: [Double] = []
         var mattingTimes: [Double] = []
         var guidedTimes: [Double] = []
+        totalTimes.reserveCapacity(frames.count)
+        mattingTimes.reserveCapacity(frames.count)
+        guidedTimes.reserveCapacity(frames.count)
+        for (i, pb) in frames.enumerated() {
+            let pts = CMTime(value: Int64(i), timescale: 60)
+            let out = try pipeline.processPixelBuffer(pb, config: pCfg, presentationTime: pts)
+            if i >= 2 || frames.count <= 4 {
+                totalTimes.append(out.telemetry.totalMs)
+                mattingTimes.append(out.telemetry.mattingMs)
+                guidedTimes.append(out.telemetry.guidedMs)
+            }
+        }
+
+        // Optional pipelined double-buffered wall-clock throughput check for Hybrid FG engines
+        if cfg.engine == .hybridRVMVisionFG || cfg.engine == .hybridRVM512VisionFG {
+            pipeline.resetState()
+            let group = DispatchGroup()
+            let tPipe0 = CFAbsoluteTimeGetCurrent()
+            for (i, pb) in frames.enumerated() {
+                group.enter()
+                let pts = CMTime(value: Int64(i), timescale: 60)
+                try pipeline.processPixelBufferPipelined(pb, config: pCfg, presentationTime: pts) { _ in
+                    group.leave()
+                }
+            }
+            group.wait()
+            let pipeWallMs = (CFAbsoluteTimeGetCurrent() - tPipe0) * 1000.0
+            let pipeFPS = pipeWallMs > 0 ? (Double(frames.count) * 1000.0 / pipeWallMs) : 0
+            notes.append(String(format: "Pipelined 2-slot throughput for `%@`: %.1f FPS (%.2f ms/frame wall-clock over %d frames).", cfg.name, pipeFPS, pipeWallMs / Double(max(1, frames.count)), frames.count))
+        }
+
+        // Pass 2: Quality metrics & contact sheet capture
+        pipeline.resetState()
         var blockinessVals: [Double] = []
         var sharpnessVals: [Double] = []
         var noiseVals: [Double] = []
@@ -943,11 +978,8 @@ func runCLI() async throws {
         var capturedStrip: [CGImage?] = []
 
         for (i, pb) in frames.enumerated() {
-            let pts = CMTime(value: Int64(i), timescale: 30)
+            let pts = CMTime(value: Int64(i), timescale: 60)
             let out = try pipeline.processPixelBuffer(pb, config: pCfg, presentationTime: pts)
-            totalTimes.append(out.telemetry.totalMs)
-            mattingTimes.append(out.telemetry.mattingMs)
-            guidedTimes.append(out.telemetry.guidedMs)
 
             let compRGB = QualityMetrics.extractRGB(from: out.texture)
             let luma = rgbToLuma(compRGB, count: out.texture.width * out.texture.height)

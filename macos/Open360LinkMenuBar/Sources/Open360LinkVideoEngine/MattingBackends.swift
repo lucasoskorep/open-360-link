@@ -25,6 +25,7 @@ public final class CoreMLRVMBackend: MattingBackend {
     public let variant: MattingEngineChoice
     public let name: String
     public let modelURL: URL?
+    public let preferredComputeUnits: MLComputeUnits
 
     private var model: MLModel?
     private var inputNames: Set<String> = []
@@ -36,7 +37,8 @@ public final class CoreMLRVMBackend: MattingBackend {
 
     private var recurrentState: [String: MLMultiArray] = [:]
     private var lastFrameSize: (Int, Int) = (0, 0)
-    private var outputTexture: MTLTexture?
+    private var outputTextureRing: [MTLTexture?] = [nil, nil]
+    private var nextOutputSlot: Int = 0
 
     private var inputWidth: Int
     private var inputHeight: Int
@@ -50,10 +52,15 @@ public final class CoreMLRVMBackend: MattingBackend {
     private var gpuSrcArray: MLMultiArray?
     private var reusableAlphaF16: [UInt16] = []
 
-    public init(variant: MattingEngineChoice, customModelURL: URL? = nil) {
+    public init(
+        variant: MattingEngineChoice,
+        customModelURL: URL? = nil,
+        computeUnits: MLComputeUnits = .cpuAndGPU
+    ) {
         self.variant = variant
         self.name = variant.shortName
         self.modelURL = customModelURL ?? ModelLocator.findRVMModel(variant: variant)
+        self.preferredComputeUnits = computeUnits
         if variant == .rvm960x540 {
             self.inputWidth = 960
             self.inputHeight = 540
@@ -78,7 +85,7 @@ public final class CoreMLRVMBackend: MattingBackend {
             throw VideoEngineError.modelNotFound(name)
         }
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        config.computeUnits = preferredComputeUnits
         let loaded = try MLModel(contentsOf: url, configuration: config)
         inspectModelDescription(loaded.modelDescription)
         self.model = loaded
@@ -168,16 +175,17 @@ public final class CoreMLRVMBackend: MattingBackend {
     }
 
     /// Allocates/reuses a shared `MTLBuffer` backed by an `MLMultiArray` for zero-copy GPU tensor packing.
-    /// Returns `nil` when the loaded model expects an image buffer, NHWC layout, or non-Float32 dtype.
-    public func prepareGPUBuffer(device: MTLDevice) throws -> (buffer: MTLBuffer, width: Int, height: Int)? {
+    /// Supports both Float16 and Float32 contiguous NCHW model inputs.
+    public func prepareGPUBuffer(device: MTLDevice) throws -> (buffer: MTLBuffer, width: Int, height: Int, dataType: MLMultiArrayDataType)? {
         _ = try ensureLoaded()
-        guard !srcIsImage && !srcIsNHWC && srcDataType == .float32 else { return nil }
+        guard !srcIsImage && !srcIsNHWC && (srcDataType == .float16 || srcDataType == .float32) else { return nil }
         let w = inputWidth
         let h = inputHeight
         let plane = w * h
-        let byteCount = 3 * plane * MemoryLayout<Float>.stride
+        let elemSize = (srcDataType == .float16) ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride
+        let byteCount = 3 * plane * elemSize
         let buf: MTLBuffer
-        if let existing = gpuSrcMetalBuffer, existing.length == byteCount {
+        if let existing = gpuSrcMetalBuffer, existing.length == byteCount, gpuSrcArray?.dataType == srcDataType {
             buf = existing
         } else {
             guard let created = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
@@ -187,13 +195,13 @@ public final class CoreMLRVMBackend: MattingBackend {
             gpuSrcArray = try MLMultiArray(
                 dataPointer: created.contents(),
                 shape: [1, 3, NSNumber(value: h), NSNumber(value: w)],
-                dataType: .float32,
+                dataType: srcDataType,
                 strides: [NSNumber(value: 3 * plane), NSNumber(value: plane), NSNumber(value: w), 1],
                 deallocator: { _ in _ = created }
             )
             buf = created
         }
-        return (buf, w, h)
+        return (buf, w, h, srcDataType)
     }
 
     public func computeAlphaFromPreparedGPUInput(device: MTLDevice) throws -> (texture: MTLTexture, elapsedMs: Double) {
@@ -413,7 +421,9 @@ public final class CoreMLRVMBackend: MattingBackend {
     }
 
     private func ensureOutputTexture(width: Int, height: Int, pixelFormat: MTLPixelFormat, device: MTLDevice) throws -> MTLTexture {
-        if let tex = outputTexture, tex.width == width, tex.height == height, tex.pixelFormat == pixelFormat {
+        let slot = nextOutputSlot
+        nextOutputSlot ^= 1
+        if let tex = outputTextureRing[slot], tex.width == width, tex.height == height, tex.pixelFormat == pixelFormat {
             return tex
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -427,14 +437,16 @@ public final class CoreMLRVMBackend: MattingBackend {
         guard let tex = device.makeTexture(descriptor: desc) else {
             throw VideoEngineError.textureCreationFailed("RVM alpha texture \(width)x\(height)")
         }
-        outputTexture = tex
+        outputTextureRing[slot] = tex
         return tex
     }
 
     private func uploadAlphaPixelBuffer(_ pb: CVPixelBuffer, device: MTLDevice) throws -> MTLTexture {
+        let slot = nextOutputSlot
+        nextOutputSlot ^= 1
         return try PixelBufferConvert.copySingleChannelToTexture(
             pb,
-            cachedTexture: &outputTexture,
+            cachedTexture: &outputTextureRing[slot],
             device: device
         )
     }
@@ -474,6 +486,18 @@ public final class CoreMLRVMBackend: MattingBackend {
         }
 
         let tex = try ensureOutputTexture(width: w, height: h, pixelFormat: .r16Float, device: device)
+
+        // Zero-conversion fast path for contiguous Float16 alpha tensors.
+        if arr.dataType == .float16 && strideX == 1 {
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, w, h),
+                mipmapLevel: 0,
+                withBytes: arr.dataPointer,
+                bytesPerRow: strideY * 2
+            )
+            return tex
+        }
+
         if reusableAlphaF16.count != w * h {
             reusableAlphaF16 = [UInt16](repeating: 0, count: w * h)
         }
@@ -565,6 +589,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
         let rvmBuffer: MTLBuffer
         let rvmWidth: Int
         let rvmHeight: Int
+        let rvmDataType: MLMultiArrayDataType
         let visionStagingPB: CVPixelBuffer?
         let visionIsInitialSync: Bool
     }
@@ -584,8 +609,8 @@ public final class HybridRVMVisionBackend: MattingBackend {
     private var latestVisionTexture: MTLTexture?
     private var visionBusy: Bool = false
     private var visionStagingPB: CVPixelBuffer?
-    private let visionStagingWidth = 640
-    private let visionStagingHeight = 360
+    private let visionStagingWidth = 512
+    private let visionStagingHeight = 288
     private var frameCounter: Int = 0
     private var lastSourceDims: (Int, Int) = (0, 0)
 
@@ -688,6 +713,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             rvmBuffer: rvmPrep.buffer,
             rvmWidth: rvmPrep.width,
             rvmHeight: rvmPrep.height,
+            rvmDataType: rvmPrep.dataType,
             visionStagingPB: stagingPB,
             visionIsInitialSync: isInitialSync
         )
@@ -1044,6 +1070,7 @@ public final class CoreMLDepthBackend {
         public let buffer: MTLBuffer
         public let width: Int
         public let height: Int
+        public let dataType: MLMultiArrayDataType
         public let runSync: Bool
     }
 
@@ -1087,7 +1114,7 @@ public final class CoreMLDepthBackend {
             throw VideoEngineError.modelNotFound("DepthAnythingV2_Small_392x224.mlmodelc")
         }
         let cfg = MLModelConfiguration()
-        cfg.computeUnits = .all
+        cfg.computeUnits = .cpuAndNeuralEngine
         let loaded = try MLModel(contentsOf: url, configuration: cfg)
         let inputs = loaded.modelDescription.inputDescriptionsByName
         let outputs = loaded.modelDescription.outputDescriptionsByName
@@ -1131,7 +1158,7 @@ public final class CoreMLDepthBackend {
     public func prepareGPUPrePassIfNeeded(device: MTLDevice, updateInterval: Int = 3) throws -> DepthPrePassPlan? {
         guard isAvailable else { return nil }
         _ = try ensureLoaded()
-        guard !inputIsImage && !inputIsNHWC && inputDataType == .float32 else { return nil }
+        guard !inputIsImage && !inputIsNHWC && (inputDataType == .float16 || inputDataType == .float32) else { return nil }
 
         let interval = max(1, updateInterval)
         stateLock.lock()
@@ -1153,9 +1180,10 @@ public final class CoreMLDepthBackend {
         let w = inputWidth
         let h = inputHeight
         let plane = w * h
-        let byteCount = 3 * plane * MemoryLayout<Float>.stride
+        let elemSize = (inputDataType == .float16) ? MemoryLayout<UInt16>.stride : MemoryLayout<Float>.stride
+        let byteCount = 3 * plane * elemSize
         let buf: MTLBuffer
-        if let existing = gpuInputMetalBuffer, existing.length == byteCount {
+        if let existing = gpuInputMetalBuffer, existing.length == byteCount, gpuInputArray?.dataType == inputDataType {
             buf = existing
         } else {
             guard let created = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
@@ -1168,14 +1196,14 @@ public final class CoreMLDepthBackend {
             gpuInputArray = try MLMultiArray(
                 dataPointer: created.contents(),
                 shape: [1, 3, NSNumber(value: h), NSNumber(value: w)],
-                dataType: .float32,
+                dataType: inputDataType,
                 strides: [NSNumber(value: 3 * plane), NSNumber(value: plane), NSNumber(value: w), 1],
                 deallocator: { _ in _ = created }
             )
             buf = created
         }
 
-        return DepthPrePassPlan(buffer: buf, width: w, height: h, runSync: runSync)
+        return DepthPrePassPlan(buffer: buf, width: w, height: h, dataType: inputDataType, runSync: runSync)
     }
 
     public func cancelPrePassDepth() {

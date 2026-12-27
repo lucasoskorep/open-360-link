@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreMedia
+import CoreML
 import CoreVideo
 import Foundation
 import ImageIO
@@ -129,8 +130,10 @@ struct HybridFuseParams {
 public final class MetalVideoPipeline {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
+    private let preCommandQueue: MTLCommandQueue
 
     private let lock = NSLock()
+    private let telemetryLock = NSLock()
     private var textureCache: CVMetalTextureCache?
 
     // Compute pipelines
@@ -153,6 +156,7 @@ public final class MetalVideoPipeline {
     private let pABComparison: MTLComputePipelineState
     private let pHybridMaskFusion: MTLComputePipelineState
     private let pRGBAToNCHWFloat32: MTLComputePipelineState
+    private let pRGBAToNCHWFloat16: MTLComputePipelineState
     private let pRGBAToBGRADownscale: MTLComputePipelineState
     private let pMaskedDownsample2x: MTLComputePipelineState
 
@@ -171,9 +175,12 @@ public final class MetalVideoPipeline {
     private var cachedBackdropTexture: MTLTexture?
     private var cachedBackdropVideoReader: VideoFileFrameReader?
 
-    // Working textures & history
-    private var rawFullTex: MTLTexture?
-    private var workRawTex: MTLTexture?
+    // Working textures & history (2-slot rings for overlap-free pipelining)
+    private var rawFullTexRing: [MTLTexture?] = [nil, nil]
+    private var workRawTexRing: [MTLTexture?] = [nil, nil]
+    private var pipelinedOutTexRing: [MTLTexture?] = [nil, nil]
+    private var pipelinedSlot: Int = 0
+    private let slotSemaphores: [DispatchSemaphore] = [DispatchSemaphore(value: 1), DispatchSemaphore(value: 1)]
     private var denoisedTex: MTLTexture?
     private var prevDenoisedTex: MTLTexture?
     private var skinTex: MTLTexture?
@@ -239,11 +246,13 @@ public final class MetalVideoPipeline {
         guard let dev = device ?? MTLCreateSystemDefaultDevice() else {
             throw VideoEngineError.metalDeviceUnavailable
         }
-        guard let queue = dev.makeCommandQueue() else {
+        guard let queue = dev.makeCommandQueue(),
+              let preQueue = dev.makeCommandQueue() else {
             throw VideoEngineError.metalCommandQueueUnavailable
         }
         self.device = dev
         self.commandQueue = queue
+        self.preCommandQueue = preQueue
 
         var cache: CVMetalTextureCache?
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
@@ -271,6 +280,7 @@ public final class MetalVideoPipeline {
         self.pABComparison = try Self.makePipeline(device: dev, library: library, name: "abComparisonComposite")
         self.pHybridMaskFusion = try Self.makePipeline(device: dev, library: library, name: "hybridMaskFusion")
         self.pRGBAToNCHWFloat32 = try Self.makePipeline(device: dev, library: library, name: "rgbaTexToNCHWFloat32")
+        self.pRGBAToNCHWFloat16 = try Self.makePipeline(device: dev, library: library, name: "rgbaTexToNCHWFloat16")
         self.pRGBAToBGRADownscale = try Self.makePipeline(device: dev, library: library, name: "rgbaToBGRADownscale")
         self.pMaskedDownsample2x = try Self.makePipeline(device: dev, library: library, name: "maskedDownsample2x")
 
@@ -308,7 +318,15 @@ public final class MetalVideoPipeline {
     public func resetState() {
         lock.lock()
         defer { lock.unlock() }
+        drainInFlightSlotsLocked()
         resetStateLocked()
+    }
+
+    private func drainInFlightSlotsLocked() {
+        for sem in slotSemaphores {
+            sem.wait()
+            sem.signal()
+        }
     }
 
     private func resetStateLocked() {
@@ -320,7 +338,7 @@ public final class MetalVideoPipeline {
         lastFrameDims = (0, 0)
     }
 
-    /// Process a single `CVPixelBuffer` (`420v`, `2vuy`, or `BGRA`) through the studio Metal pipeline.
+    /// Process a single `CVPixelBuffer` (`420v`, `2vuy`, or `BGRA`) synchronously through the studio Metal pipeline.
     public func processPixelBuffer(
         _ pixelBuffer: CVPixelBuffer,
         config: VideoPipelineConfig = .default,
@@ -329,14 +347,77 @@ public final class MetalVideoPipeline {
     ) throws -> ProcessedFrameOutput {
         lock.lock()
         defer { lock.unlock() }
+        drainInFlightSlotsLocked()
+        guard let output = try executeFrameLocked(
+            pixelBuffer,
+            config: config,
+            presentationTime: presentationTime,
+            sink: sink,
+            slot: 0,
+            pipelinedCompletion: nil
+        ) else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        return output
+    }
 
+    /// Process a frame with 2-slot double-buffered GPU/ANE pipelining.
+    /// Returns as soon as the main GPU command buffer is committed so Frame N+1 can overlap;
+    /// `onComplete` fires on Metal's completion handler with the pre-blitted `.shared` output texture.
+    public func processPixelBufferPipelined(
+        _ pixelBuffer: CVPixelBuffer,
+        config: VideoPipelineConfig = .default,
+        presentationTime: CMTime = .zero,
+        sink: (any VideoFrameSink)? = nil,
+        onComplete: @escaping (Result<ProcessedFrameOutput, Error>) -> Void
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let slot = pipelinedSlot
+        pipelinedSlot ^= 1
+        slotSemaphores[slot].wait()
+
+        var didCommitMain = false
+        defer {
+            if !didCommitMain {
+                slotSemaphores[slot].signal()
+            }
+        }
+
+        _ = try executeFrameLocked(
+            pixelBuffer,
+            config: config,
+            presentationTime: presentationTime,
+            sink: sink,
+            slot: slot,
+            pipelinedCompletion: onComplete
+        )
+        didCommitMain = true
+    }
+
+    private func executeFrameLocked(
+        _ pixelBuffer: CVPixelBuffer,
+        config: VideoPipelineConfig,
+        presentationTime: CMTime,
+        sink: (any VideoFrameSink)?,
+        slot: Int,
+        pipelinedCompletion: ((Result<ProcessedFrameOutput, Error>) -> Void)?
+    ) throws -> ProcessedFrameOutput? {
         let totalStart = CFAbsoluteTimeGetCurrent()
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let wireCodec = fourCCString(fmt)
 
+        let isPipelined = (pipelinedCompletion != nil)
+        let otherSlot = 1 - slot
+
         if lastProfile != config.captureProfile {
+            if isPipelined {
+                slotSemaphores[otherSlot].wait()
+                slotSemaphores[otherSlot].signal()
+            }
             resetStateLocked()
             lastProfile = config.captureProfile
         }
@@ -365,15 +446,23 @@ public final class MetalVideoPipeline {
         }
 
         if lastFrameDims != (workW, workH) {
+            if isPipelined {
+                slotSemaphores[otherSlot].wait()
+                slotSemaphores[otherSlot].signal()
+            }
             hasHistory = false
             lastFrameDims = (workW, workH)
         }
 
         // Allocate/reuse working textures (keep any texture exposed in ProcessedFrameOutput .shared)
+        var curRawFullTex: MTLTexture?
         if workW != srcW || workH != srcH {
-            rawFullTex = try ensureTex(rawFullTex, width: srcW, height: srcH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            let rf = try ensureTex(rawFullTexRing[slot], width: srcW, height: srcH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            rawFullTexRing[slot] = rf
+            curRawFullTex = rf
         }
-        workRawTex = try ensureTex(workRawTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        let curWorkRawTex = try ensureTex(workRawTexRing[slot], width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        workRawTexRing[slot] = curWorkRawTex
         denoisedTex = try ensureTex(denoisedTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
         prevDenoisedTex = try ensureTex(prevDenoisedTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
         skinTex = try ensureTex(skinTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
@@ -437,9 +526,9 @@ public final class MetalVideoPipeline {
         }
 
         var primaryHybridPlan: HybridRVMVisionBackend.HybridPrePassPlan?
-        var primaryRVMPrep: (buffer: MTLBuffer, width: Int, height: Int)?
+        var primaryRVMPrep: (buffer: MTLBuffer, width: Int, height: Int, dataType: MLMultiArrayDataType)?
         var secondaryHybridPlan: HybridRVMVisionBackend.HybridPrePassPlan?
-        var secondaryRVMPrep: (buffer: MTLBuffer, width: Int, height: Int)?
+        var secondaryRVMPrep: (buffer: MTLBuffer, width: Int, height: Int, dataType: MLMultiArrayDataType)?
         var depthPlan: CoreMLDepthBackend.DepthPrePassPlan?
 
         do {
@@ -471,7 +560,7 @@ public final class MetalVideoPipeline {
 
         var preRetainedCVTextures: [CVMetalTexture] = []
         if needsPrePass {
-            guard let preCmd = commandQueue.makeCommandBuffer() else {
+            guard let preCmd = preCommandQueue.makeCommandBuffer() else {
                 if primaryHybridPlan?.visionStagingPB != nil && primaryHybridPlan?.visionIsInitialSync == false {
                     primaryHybridBackend?.cancelPrePassVision()
                 }
@@ -486,33 +575,33 @@ public final class MetalVideoPipeline {
 
             do {
                 if workW != srcW || workH != srcH {
-                    try encodeColorConversion(pixelBuffer: pixelBuffer, dst: rawFullTex!, commandBuffer: preCmd, retained: &preRetainedCVTextures)
+                    try encodeColorConversion(pixelBuffer: pixelBuffer, dst: curRawFullTex!, commandBuffer: preCmd, retained: &preRetainedCVTextures)
                     var sp = ScaleParams(srcWidth: UInt32(srcW), srcHeight: UInt32(srcH), dstWidth: UInt32(workW), dstHeight: UInt32(workH))
-                    encode2D(commandBuffer: preCmd, pipeline: pLanczosDownsample, textures: [rawFullTex!, workRawTex!], bytes: &sp, byteLength: MemoryLayout<ScaleParams>.stride, width: workW, height: workH)
+                    encode2D(commandBuffer: preCmd, pipeline: pLanczosDownsample, textures: [curRawFullTex!, curWorkRawTex], bytes: &sp, byteLength: MemoryLayout<ScaleParams>.stride, width: workW, height: workH)
                 } else {
-                    try encodeColorConversion(pixelBuffer: pixelBuffer, dst: workRawTex!, commandBuffer: preCmd, retained: &preRetainedCVTextures)
+                    try encodeColorConversion(pixelBuffer: pixelBuffer, dst: curWorkRawTex, commandBuffer: preCmd, retained: &preRetainedCVTextures)
                 }
 
                 if let plan = primaryHybridPlan {
-                    encodeTensorPack(commandBuffer: preCmd, src: workRawTex!, buffer: plan.rvmBuffer, width: plan.rvmWidth, height: plan.rvmHeight)
+                    encodeTensorPack(commandBuffer: preCmd, src: curWorkRawTex, buffer: plan.rvmBuffer, width: plan.rvmWidth, height: plan.rvmHeight, dataType: plan.rvmDataType)
                     if let pb = plan.visionStagingPB {
-                        encodeVisionStagingDownscale(commandBuffer: preCmd, src: workRawTex!, dstPB: pb, retained: &preRetainedCVTextures)
+                        encodeVisionStagingDownscale(commandBuffer: preCmd, src: curWorkRawTex, dstPB: pb, retained: &preRetainedCVTextures)
                     }
                 } else if let prep = primaryRVMPrep {
-                    encodeTensorPack(commandBuffer: preCmd, src: workRawTex!, buffer: prep.buffer, width: prep.width, height: prep.height)
+                    encodeTensorPack(commandBuffer: preCmd, src: curWorkRawTex, buffer: prep.buffer, width: prep.width, height: prep.height, dataType: prep.dataType)
                 }
 
                 if let plan = secondaryHybridPlan {
-                    encodeTensorPack(commandBuffer: preCmd, src: workRawTex!, buffer: plan.rvmBuffer, width: plan.rvmWidth, height: plan.rvmHeight)
+                    encodeTensorPack(commandBuffer: preCmd, src: curWorkRawTex, buffer: plan.rvmBuffer, width: plan.rvmWidth, height: plan.rvmHeight, dataType: plan.rvmDataType)
                     if let pb = plan.visionStagingPB {
-                        encodeVisionStagingDownscale(commandBuffer: preCmd, src: workRawTex!, dstPB: pb, retained: &preRetainedCVTextures)
+                        encodeVisionStagingDownscale(commandBuffer: preCmd, src: curWorkRawTex, dstPB: pb, retained: &preRetainedCVTextures)
                     }
                 } else if let prep = secondaryRVMPrep {
-                    encodeTensorPack(commandBuffer: preCmd, src: workRawTex!, buffer: prep.buffer, width: prep.width, height: prep.height)
+                    encodeTensorPack(commandBuffer: preCmd, src: curWorkRawTex, buffer: prep.buffer, width: prep.width, height: prep.height, dataType: prep.dataType)
                 }
 
                 if let dPlan = depthPlan {
-                    encodeTensorPack(commandBuffer: preCmd, src: workRawTex!, buffer: dPlan.buffer, width: dPlan.width, height: dPlan.height)
+                    encodeTensorPack(commandBuffer: preCmd, src: curWorkRawTex, buffer: dPlan.buffer, width: dPlan.width, height: dPlan.height, dataType: dPlan.dataType)
                 }
             } catch {
                 if primaryHybridPlan?.visionStagingPB != nil && primaryHybridPlan?.visionIsInitialSync == false {
@@ -671,16 +760,16 @@ public final class MetalVideoPipeline {
         // Stage 1 & 2: Color conversion (+ Lanczos-3 if 4K -> 1080p) if pre-pass did not already run
         if !needsPrePass {
             if workW != srcW || workH != srcH {
-                try encodeColorConversion(pixelBuffer: pixelBuffer, dst: rawFullTex!, commandBuffer: cmd, retained: &retainedCVTextures)
+                try encodeColorConversion(pixelBuffer: pixelBuffer, dst: curRawFullTex!, commandBuffer: cmd, retained: &retainedCVTextures)
                 var sp = ScaleParams(srcWidth: UInt32(srcW), srcHeight: UInt32(srcH), dstWidth: UInt32(workW), dstHeight: UInt32(workH))
-                encode2D(commandBuffer: cmd, pipeline: pLanczosDownsample, textures: [rawFullTex!, workRawTex!], bytes: &sp, byteLength: MemoryLayout<ScaleParams>.stride, width: workW, height: workH)
+                encode2D(commandBuffer: cmd, pipeline: pLanczosDownsample, textures: [curRawFullTex!, curWorkRawTex], bytes: &sp, byteLength: MemoryLayout<ScaleParams>.stride, width: workW, height: workH)
             } else {
-                try encodeColorConversion(pixelBuffer: pixelBuffer, dst: workRawTex!, commandBuffer: cmd, retained: &retainedCVTextures)
+                try encodeColorConversion(pixelBuffer: pixelBuffer, dst: curWorkRawTex, commandBuffer: cmd, retained: &retainedCVTextures)
             }
         }
 
         // Stage 3: IQ Pre-chain (bypass disabled passes cleanly!)
-        var iqTex: MTLTexture = workRawTex!
+        var iqTex: MTLTexture = curWorkRawTex
         let runDenoise = config.lowLightDenoiseEnabled && config.denoiseStrength > 0.001
         if runDenoise {
             var dp = DenoiseParams(
@@ -783,7 +872,7 @@ public final class MetalVideoPipeline {
             finalAlphaA = encodeAlphaRefinement(
                 commandBuffer: cmd,
                 rawAlpha: rawA,
-                guidanceRGB: workRawTex!,
+                guidanceRGB: curWorkRawTex,
                 upsampled: alphaUpsampledA!,
                 guided: alphaGuidedA!,
                 emaOut: alphaEMAA!,
@@ -798,7 +887,7 @@ public final class MetalVideoPipeline {
             finalAlphaB = encodeAlphaRefinement(
                 commandBuffer: cmd,
                 rawAlpha: rawB,
-                guidanceRGB: workRawTex!,
+                guidanceRGB: curWorkRawTex,
                 upsampled: alphaUpsampledB!,
                 guided: alphaGuidedB!,
                 emaOut: alphaEMAB!,
@@ -900,7 +989,7 @@ public final class MetalVideoPipeline {
                 commandBuffer: cmd,
                 pipeline: pABComparison,
                 textures: [
-                    workRawTex!,
+                    curWorkRawTex,
                     gradedOut,
                     needDual ? compBOut : gradedOut,
                     finalAlphaA ?? dummySingleTex,
@@ -950,7 +1039,7 @@ public final class MetalVideoPipeline {
                     blit.copy(from: denoisedTex!, to: prevDenoisedTex!)
                 }
                 if needEMAState {
-                    blit.copy(from: workRawTex!, to: prevLumaRefTex!)
+                    blit.copy(from: curWorkRawTex, to: prevLumaRefTex!)
                     if let a = finalAlphaA {
                         blit.copy(from: a, to: prevAlphaA!)
                     }
@@ -991,28 +1080,116 @@ public final class MetalVideoPipeline {
             }
         }
 
+        if let onComplete = pipelinedCompletion {
+            let pipeOutTex = try ensureTex(
+                pipelinedOutTexRing[slot],
+                width: outW,
+                height: outH,
+                format: .rgba16Float,
+                usage: [.shaderRead, .shaderWrite]
+            )
+            pipelinedOutTexRing[slot] = pipeOutTex
+            if let blit = cmd.makeBlitCommandEncoder() {
+                blit.copy(from: finalRenderTex, to: pipeOutTex)
+                blit.endEncoding()
+            }
+
+            let capturedCV = retainedCVTextures
+            let capturedOutPB = outPB
+            let capturedMattingMs = mattingMs
+            let capturedSecondaryMattingMs = secondaryMattingMs
+            let capturedGuidedMs = guidedMs
+            let capturedDepthMs = depthMs
+            let capturedModelA = modelAName
+            let capturedModelB = modelBName
+            let capturedAlphaA = finalAlphaA
+            let capturedAlphaB = finalAlphaB
+            let capturedSink = sink
+
+            cmd.addCompletedHandler { [weak self] cb in
+                _ = capturedCV.count // retain CVMetalTexture wrappers through GPU completion
+                guard let self else { return }
+
+                if let err = cb.error {
+                    onComplete(.failure(err))
+                    self.slotSemaphores[slot].signal()
+                    return
+                }
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let compositeMs = (now - compStart) * 1000.0
+                let totalMs = (now - totalStart) * 1000.0
+                self.telemetryLock.lock()
+                if self.lastFrameTimestamp > 0 {
+                    let instFPS = 1.0 / max(1e-4, now - self.lastFrameTimestamp)
+                    self.smoothedFPS = self.smoothedFPS == 0 ? instFPS : (self.smoothedFPS * 0.8 + instFPS * 0.2)
+                } else if totalMs > 0 {
+                    self.smoothedFPS = min(120.0, 1000.0 / totalMs)
+                }
+                let fpsSnapshot = self.smoothedFPS
+                self.lastFrameTimestamp = now
+                self.telemetryLock.unlock()
+
+                if let outPB = capturedOutPB, let sink = capturedSink {
+                    sink.submitFrame(outPB, presentationTime: presentationTime)
+                }
+
+                let telemetry = FrameTelemetry(
+                    fps: fpsSnapshot,
+                    totalMs: totalMs,
+                    mattingMs: capturedMattingMs,
+                    secondaryMattingMs: capturedSecondaryMattingMs,
+                    guidedMs: capturedGuidedMs,
+                    depthMs: capturedDepthMs,
+                    compositeMs: compositeMs,
+                    width: outW,
+                    height: outH,
+                    wireCodec: wireCodec,
+                    modelAName: capturedModelA,
+                    modelBName: capturedModelB
+                )
+                let output = ProcessedFrameOutput(
+                    texture: pipeOutTex,
+                    pixelBuffer: capturedOutPB,
+                    alphaTextureA: capturedAlphaA,
+                    alphaTextureB: capturedAlphaB,
+                    rawTexture: curWorkRawTex,
+                    telemetry: telemetry
+                )
+                onComplete(.success(output))
+                self.slotSemaphores[slot].signal()
+            }
+
+            hasHistory = true
+            cmd.commit()
+            return nil
+        }
+
         cmd.commit()
         cmd.waitUntilCompleted()
         _ = retainedCVTextures.count // keep alive through GPU completion
         hasHistory = true
 
-        let compositeMs = (CFAbsoluteTimeGetCurrent() - compStart) * 1000.0
-        let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
         let now = CFAbsoluteTimeGetCurrent()
+        let compositeMs = (now - compStart) * 1000.0
+        let totalMs = (now - totalStart) * 1000.0
+        telemetryLock.lock()
         if lastFrameTimestamp > 0 {
             let instFPS = 1.0 / max(1e-4, now - lastFrameTimestamp)
             smoothedFPS = smoothedFPS == 0 ? instFPS : (smoothedFPS * 0.8 + instFPS * 0.2)
         } else if totalMs > 0 {
             smoothedFPS = min(120.0, 1000.0 / totalMs)
         }
+        let fpsSnapshot = smoothedFPS
         lastFrameTimestamp = now
+        telemetryLock.unlock()
 
         if let outPB = outPB, let sink = sink {
             sink.submitFrame(outPB, presentationTime: presentationTime)
         }
 
         let telemetry = FrameTelemetry(
-            fps: smoothedFPS,
+            fps: fpsSnapshot,
             totalMs: totalMs,
             mattingMs: mattingMs,
             secondaryMattingMs: secondaryMattingMs,
@@ -1031,7 +1208,7 @@ public final class MetalVideoPipeline {
             pixelBuffer: outPB,
             alphaTextureA: finalAlphaA,
             alphaTextureB: finalAlphaB,
-            rawTexture: workRawTex!,
+            rawTexture: curWorkRawTex,
             telemetry: telemetry
         )
     }
@@ -1186,10 +1363,26 @@ public final class MetalVideoPipeline {
         guard let cmd = commandQueue.makeCommandBuffer() else {
             throw VideoEngineError.metalCommandQueueUnavailable
         }
-        encodeTensorPack(commandBuffer: cmd, src: source, buffer: buf, width: width, height: height)
+        encodeTensorPack(commandBuffer: cmd, src: source, buffer: buf, width: width, height: height, dataType: .float32)
         cmd.commit()
         cmd.waitUntilCompleted()
         let ptr = buf.contents().assumingMemoryBound(to: Float.self)
+        return Array(UnsafeBufferPointer(start: ptr, count: count))
+    }
+
+    /// Pack an RGBA texture into contiguous planar NCHW Float16 `[0, 1]` via GPU compute (reusable by unit tests).
+    func runRGBAToNCHWFloat16(source: MTLTexture, width: Int, height: Int) throws -> [UInt16] {
+        let count = 3 * width * height
+        guard let buf = device.makeBuffer(length: count * MemoryLayout<UInt16>.stride, options: .storageModeShared) else {
+            throw VideoEngineError.textureCreationFailed("NCHW F16 buffer \(width)x\(height)")
+        }
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        encodeTensorPack(commandBuffer: cmd, src: source, buffer: buf, width: width, height: height, dataType: .float16)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        let ptr = buf.contents().assumingMemoryBound(to: UInt16.self)
         return Array(UnsafeBufferPointer(start: ptr, count: count))
     }
 
@@ -1200,16 +1393,18 @@ public final class MetalVideoPipeline {
         src: MTLTexture,
         buffer: MTLBuffer,
         width: Int,
-        height: Int
+        height: Int,
+        dataType: MLMultiArrayDataType
     ) {
         guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        let pso = (dataType == .float16) ? pRGBAToNCHWFloat16 : pRGBAToNCHWFloat32
         var params = TensorPackParams(width: UInt32(width), height: UInt32(height))
-        enc.setComputePipelineState(pRGBAToNCHWFloat32)
+        enc.setComputePipelineState(pso)
         enc.setTexture(src, index: 0)
         enc.setBuffer(buffer, offset: 0, index: 0)
         enc.setBytes(&params, length: MemoryLayout<TensorPackParams>.stride, index: 1)
-        let tw = min(16, max(1, pRGBAToNCHWFloat32.threadExecutionWidth))
-        let th = min(16, max(1, pRGBAToNCHWFloat32.maxTotalThreadsPerThreadgroup / tw))
+        let tw = min(16, max(1, pso.threadExecutionWidth))
+        let th = min(16, max(1, pso.maxTotalThreadsPerThreadgroup / tw))
         enc.dispatchThreads(
             MTLSize(width: width, height: height, depth: 1),
             threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1)

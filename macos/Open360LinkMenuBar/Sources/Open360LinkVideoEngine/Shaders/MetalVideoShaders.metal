@@ -203,6 +203,23 @@ kernel void rgbaTexToNCHWFloat32(
     dstNCHW[2u * plane + idx] = rgb.b;
 }
 
+// Pack bilinearly-sampled RGBA texture into contiguous planar NCHW Float16 [0..1]
+kernel void rgbaTexToNCHWFloat16(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    device half* dstNCHW [[buffer(0)]],
+    constant TensorPackParams& params [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(params.width, params.height);
+    half3 rgb = half3(clamp(srcTex.sample(linearClampSampler, uv).rgb, 0.0f, 1.0f));
+    uint plane = params.width * params.height;
+    uint idx = gid.y * params.width + gid.x;
+    dstNCHW[idx] = rgb.r;
+    dstNCHW[plane + idx] = rgb.g;
+    dstNCHW[2u * plane + idx] = rgb.b;
+}
+
 // GPU bilinear downscale into IOSurface BGRA CVPixelBuffer (e.g. 640x360 Vision-FG staging)
 kernel void rgbaToBGRADownscale(
     texture2d<float, access::sample> srcTex [[texture(0)]],

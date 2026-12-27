@@ -24,7 +24,7 @@ private final class StudioRuntimeState: @unchecked Sendable {
     var sinkEnabled: Bool = false
     var recorder: VideoToolboxRecorder?
     var recordingStartPTS: CMTime?
-    var isProcessingFrame: Bool = false
+    var inFlightFrames: Int = 0
     var lastTelemetryPublish: CFAbsoluteTime = 0
     var lastInputPixelBuffer: CVPixelBuffer?
     var lastOutputPixelBuffer: CVPixelBuffer?
@@ -287,10 +287,10 @@ public final class StudioViewModel: ObservableObject {
 
     private func enqueueFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, pipeline: MetalVideoPipeline) {
         let shouldProcess = runtime.withLock { state -> Bool in
-            if state.isProcessingFrame {
+            if state.inFlightFrames >= 2 {
                 return false
             }
-            state.isProcessingFrame = true
+            state.inFlightFrames += 1
             return true
         }
         guard shouldProcess else { return }
@@ -300,9 +300,6 @@ public final class StudioViewModel: ObservableObject {
 
         processingQueue.async { [weak self] in
             guard let self else { return }
-            defer {
-                self.runtime.withLock { $0.isProcessingFrame = false }
-            }
 
             let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, VideoToolboxRecorder?) in
                 let sink = state.sinkEnabled ? state.sink : nil
@@ -310,46 +307,65 @@ public final class StudioViewModel: ObservableObject {
             }
 
             do {
-                let output = try boxedPipeline.value.processPixelBuffer(
+                try boxedPipeline.value.processPixelBufferPipelined(
                     boxedBuffer.value,
                     config: snapshot.0,
                     presentationTime: presentationTime,
                     sink: snapshot.1
-                )
-
-                self.frameBuffer.publish(texture: output.texture, commandQueue: boxedPipeline.value.commandQueue)
-
-                let now = CFAbsoluteTimeGetCurrent()
-                let shouldPublishTelemetry = self.runtime.withLock { state -> Bool in
-                    state.lastInputPixelBuffer = boxedBuffer.value
-                    state.lastOutputPixelBuffer = output.pixelBuffer
-                    state.lastOutputTexture = output.texture
-                    state.lastTelemetry = output.telemetry
-                    if now - state.lastTelemetryPublish >= 0.12 {
-                        state.lastTelemetryPublish = now
-                        return true
-                    }
-                    return false
-                }
-
-                if let recorder = snapshot.2, let outPB = output.pixelBuffer {
-                    let recPTS: CMTime = self.runtime.withLock { state in
-                        if let start = state.recordingStartPTS {
-                            return CMTimeSubtract(presentationTime, start)
+                ) { [weak self] result in
+                    guard let self else { return }
+                    defer {
+                        self.runtime.withLock {
+                            $0.inFlightFrames = max(0, $0.inFlightFrames - 1)
                         }
-                        state.recordingStartPTS = presentationTime
-                        return .zero
                     }
-                    try? recorder.append(outPB, presentationTime: recPTS)
-                }
 
-                if shouldPublishTelemetry {
-                    let tel = output.telemetry
-                    Task { @MainActor [weak self] in
-                        self?.telemetry = tel
+                    switch result {
+                    case .success(let output):
+                        self.frameBuffer.publishDirect(texture: output.texture)
+
+                        let now = CFAbsoluteTimeGetCurrent()
+                        let shouldPublishTelemetry = self.runtime.withLock { state -> Bool in
+                            state.lastInputPixelBuffer = boxedBuffer.value
+                            state.lastOutputPixelBuffer = output.pixelBuffer
+                            state.lastOutputTexture = output.texture
+                            state.lastTelemetry = output.telemetry
+                            if now - state.lastTelemetryPublish >= 0.12 {
+                                state.lastTelemetryPublish = now
+                                return true
+                            }
+                            return false
+                        }
+
+                        if let recorder = snapshot.2, let outPB = output.pixelBuffer {
+                            let recPTS: CMTime = self.runtime.withLock { state in
+                                if let start = state.recordingStartPTS {
+                                    return CMTimeSubtract(presentationTime, start)
+                                }
+                                state.recordingStartPTS = presentationTime
+                                return .zero
+                            }
+                            try? recorder.append(outPB, presentationTime: recPTS)
+                        }
+
+                        if shouldPublishTelemetry {
+                            let tel = output.telemetry
+                            Task { @MainActor [weak self] in
+                                self?.telemetry = tel
+                            }
+                        }
+
+                    case .failure(let error):
+                        let msg = error.localizedDescription
+                        Task { @MainActor [weak self] in
+                            self?.errorMessage = msg
+                        }
                     }
                 }
             } catch {
+                self.runtime.withLock {
+                    $0.inFlightFrames = max(0, $0.inFlightFrames - 1)
+                }
                 let msg = error.localizedDescription
                 Task { @MainActor [weak self] in
                     self?.errorMessage = msg

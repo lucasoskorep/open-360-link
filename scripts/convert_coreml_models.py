@@ -243,6 +243,7 @@ def convert_rvm_model(
 ) -> dict[str, Any]:
     import torch
     from torch import nn
+    from torch.nn import functional as F
 
     name = spec_cfg["name"]
     width = spec_cfg["width"]
@@ -271,7 +272,7 @@ def convert_rvm_model(
     base_model.load_state_dict(state_dict)
     base_model.eval()
 
-    class RVMWrapper(nn.Module):
+    class RVMAlphaOnlyWrapper(nn.Module):
         def __init__(self, net: nn.Module, ratio: float):
             super().__init__()
             self.net = net
@@ -285,10 +286,34 @@ def convert_rvm_model(
             r3i: torch.Tensor,
             r4i: torch.Tensor,
         ):
-            fgr, pha, r1o, r2o, r3o, r4o = self.net(
-                src, r1i, r2i, r3i, r4i, downsample_ratio=self.ratio
+            src_sm = F.interpolate(
+                src,
+                scale_factor=self.ratio,
+                mode="bilinear",
+                align_corners=False,
+                recompute_scale_factor=False,
             )
-            return fgr, pha, r1o, r2o, r3o, r4o
+            f1, f2, f3, f4 = self.net.backbone(src_sm)
+            f4 = self.net.aspp(f4)
+            hid, r1o, r2o, r3o, r4o = self.net.decoder(
+                src_sm, f1, f2, f3, f4, r1i, r2i, r3i, r4i
+            )
+            fgr_res, base_pha = self.net.project_mat(hid).split([3, 1], dim=1)
+            ref = self.net.refiner
+            base_x = torch.cat([src_sm, src_sm.mean(1, keepdim=True)], dim=1)
+            base_y = torch.cat([fgr_res, base_pha], dim=1)
+            mean_x = ref.box_filter(base_x)
+            mean_y = ref.box_filter(base_y)
+            cov_xy = ref.box_filter(base_x * base_y) - mean_x * mean_y
+            var_x = ref.box_filter(base_x * base_x) - mean_x * mean_x
+            A = ref.conv(torch.cat([cov_xy, var_x, hid], dim=1))
+            b = mean_y - A * mean_x
+            H, W = src.shape[2], src.shape[3]
+            A_pha = F.interpolate(A[:, 3:4], (H, W), mode="bilinear", align_corners=False)
+            b_pha = F.interpolate(b[:, 3:4], (H, W), mode="bilinear", align_corners=False)
+            fine_luma = src.mean(1, keepdim=True)
+            pha = (A_pha * fine_luma + b_pha).clamp(0.0, 1.0)
+            return pha, r1o, r2o, r3o, r4o
 
     # Discover exact recurrent state shapes via initial dummy pass with None states.
     with torch.no_grad():
@@ -299,21 +324,25 @@ def convert_rvm_model(
         r_shapes = [tuple(int(d) for d in t.shape) for t in (r1_0, r2_0, r3_0, r4_0)]
         print(f"    discovered recurrent shapes: r1={r_shapes[0]} r2={r_shapes[1]} r3={r_shapes[2]} r4={r_shapes[3]}")
 
-        # Verify recurrent pass keeps shapes identical.
+        # Verify recurrent pass keeps shapes identical and alpha-only refiner matches original.
         r_zeros = [torch.zeros(s, dtype=torch.float32) for s in r_shapes]
-        wrapper = RVMWrapper(base_model, downsample_ratio).eval()
-        fgr1, pha1, r1_1, r2_1, r3_1, r4_1 = wrapper(dummy_src, *r_zeros)
+        wrapper = RVMAlphaOnlyWrapper(base_model, downsample_ratio).eval()
+        pha1, r1_1, r2_1, r3_1, r4_1 = wrapper(dummy_src, *r_zeros)
         out_r_shapes = [tuple(int(d) for d in t.shape) for t in (r1_1, r2_1, r3_1, r4_1)]
         if out_r_shapes != r_shapes:
             raise RuntimeError(
                 f"Recurrent shape mismatch for {name}: in={r_shapes}, out={out_r_shapes}"
             )
-        assert tuple(fgr1.shape) == (1, 3, height, width), f"Unexpected fgr shape: {fgr1.shape}"
         assert tuple(pha1.shape) == (1, 1, height, width), f"Unexpected pha shape: {pha1.shape}"
 
         # Reference output on synthetic frame 0 for parity check against CoreML FP16.
         ref_frame = torch.from_numpy(make_synthetic_frame(height, width, 0))
-        ref_fgr, ref_pha, *_ = wrapper(ref_frame, *r_zeros)
+        ref_fgr, ref_pha, *_ = base_model(ref_frame, *r_zeros, downsample_ratio=downsample_ratio)
+        alpha_only_pha, *_ = wrapper(ref_frame, *r_zeros)
+        max_alpha_diff = float((ref_pha - alpha_only_pha).abs().max())
+        if max_alpha_diff >= 1e-6:
+            raise RuntimeError(f"Alpha-only wrapper diverged from base model: max_diff={max_alpha_diff}")
+        print(f"    verified PyTorch alpha-only parity: max_diff={max_alpha_diff:.8f}")
         ref_fgr_np = ref_fgr.numpy()
         ref_pha_np = ref_pha.numpy()
 
@@ -325,26 +354,25 @@ def convert_rvm_model(
         traced = torch.jit.trace(wrapper, (dummy_src, *r_zeros), strict=False)
         traced.eval()
 
-        print(f"    converting {name} to CoreML FP16 MLProgram (macOS13+)...")
+        print(f"    converting {name} to CoreML FP16 I/O alpha-only MLProgram (macOS13+)...")
         mlmodel = ct.convert(
             traced,
             convert_to="mlprogram",
             compute_precision=ct.precision.FLOAT16,
             minimum_deployment_target=ct.target.macOS13,
             inputs=[
-                ct.TensorType(name="src", shape=(1, 3, height, width), dtype=np.float32),
-                ct.TensorType(name="r1i", shape=r_shapes[0], dtype=np.float32),
-                ct.TensorType(name="r2i", shape=r_shapes[1], dtype=np.float32),
-                ct.TensorType(name="r3i", shape=r_shapes[2], dtype=np.float32),
-                ct.TensorType(name="r4i", shape=r_shapes[3], dtype=np.float32),
+                ct.TensorType(name="src", shape=(1, 3, height, width), dtype=np.float16),
+                ct.TensorType(name="r1i", shape=r_shapes[0], dtype=np.float16),
+                ct.TensorType(name="r2i", shape=r_shapes[1], dtype=np.float16),
+                ct.TensorType(name="r3i", shape=r_shapes[2], dtype=np.float16),
+                ct.TensorType(name="r4i", shape=r_shapes[3], dtype=np.float16),
             ],
             outputs=[
-                ct.TensorType(name="fgr", dtype=np.float32),
-                ct.TensorType(name="pha", dtype=np.float32),
-                ct.TensorType(name="r1o", dtype=np.float32),
-                ct.TensorType(name="r2o", dtype=np.float32),
-                ct.TensorType(name="r3o", dtype=np.float32),
-                ct.TensorType(name="r4o", dtype=np.float32),
+                ct.TensorType(name="pha", dtype=np.float16),
+                ct.TensorType(name="r1o", dtype=np.float16),
+                ct.TensorType(name="r2o", dtype=np.float16),
+                ct.TensorType(name="r3o", dtype=np.float16),
+                ct.TensorType(name="r4o", dtype=np.float16),
             ],
         )
         mlmodel.short_description = spec_cfg["description"]
@@ -364,11 +392,11 @@ def convert_rvm_model(
             inp["value_range"] = [0.0, 1.0]
             inp["normalization"] = (
                 "Applied inside MobileNetV3 encoder: (x - [0.485, 0.456, 0.406]) / "
-                "[0.229, 0.224, 0.225]. Pass linear RGB [0, 1] float32 NCHW."
+                "[0.229, 0.224, 0.225]. Pass linear RGB [0, 1] float16 NCHW."
             )
         else:
             inp["layout"] = "NCHW"
-            inp["value_range"] = "unbounded finite float (zeros on first frame)"
+            inp["value_range"] = "unbounded finite float16 (zeros on first frame)"
             inp["normalization"] = "feed previous frame's matching r*o output tensor"
     for out in outputs_meta:
         if out["name"] == "fgr":
@@ -379,10 +407,10 @@ def convert_rvm_model(
         elif out["name"] == "pha":
             out["layout"] = "NCHW"
             out["value_range"] = [0.0, 1.0]
-            out["notes"] = "Predicted alpha matte clamped to [0, 1] (1=foreground, 0=background)"
+            out["notes"] = "Predicted alpha matte clamped to [0, 1] float16 (1=foreground, 0=background)"
         else:
             out["layout"] = "NCHW"
-            out["value_range"] = "unbounded finite float"
+            out["value_range"] = "unbounded finite float16"
             out["notes"] = "Recurrent ConvGRU state; pass to matching r*i on next frame"
 
     verify_info = verify_and_benchmark_rvm(
@@ -428,6 +456,7 @@ def convert_dav2_model(
 ) -> dict[str, Any]:
     import torch
     from torch import nn
+    from torch.nn import functional as F
     from huggingface_hub import hf_hub_download
     from transformers import AutoModelForDepthEstimation
 
@@ -515,17 +544,17 @@ def convert_dav2_model(
         traced = torch.jit.trace(wrapper, (dummy_img,), strict=False)
         traced.eval()
 
-        print(f"    converting {name} to CoreML FP16 MLProgram (macOS13+)...")
+        print(f"    converting {name} to CoreML FP16 I/O MLProgram (macOS13+)...")
         mlmodel = ct.convert(
             traced,
             convert_to="mlprogram",
             compute_precision=ct.precision.FLOAT16,
             minimum_deployment_target=ct.target.macOS13,
             inputs=[
-                ct.TensorType(name="image", shape=(1, 3, height, width), dtype=np.float32),
+                ct.TensorType(name="image", shape=(1, 3, height, width), dtype=np.float16),
             ],
             outputs=[
-                ct.TensorType(name="depth", dtype=np.float32),
+                ct.TensorType(name="depth", dtype=np.float16),
             ],
         )
         mlmodel.short_description = spec_cfg["description"]
@@ -542,7 +571,7 @@ def convert_dav2_model(
         inp["layout"] = "NCHW"
         inp["value_range"] = [0.0, 1.0]
         inp["normalization"] = (
-            f"Applied inside model: (x - {DAV2_MEAN}) / {DAV2_STD}. Pass linear RGB [0, 1] float32."
+            f"Applied inside model: (x - {DAV2_MEAN}) / {DAV2_STD}. Pass linear RGB [0, 1] float16."
         )
     for out in outputs_meta:
         out["layout"] = "NCHW"
@@ -617,7 +646,9 @@ def read_compiled_metadata_io(mlmodelc_path: Path) -> tuple[list[dict[str, Any]]
     return convert_list(data.get("inputSchema", [])), convert_list(data.get("outputSchema", []))
 
 
-def compute_latency_stats(warmup_first_ms: float, samples_ms: list[float]) -> dict[str, float]:
+def compute_latency_stats(
+    warmup_first_ms: float, samples_ms: list[float], compute_units: str = "ALL"
+) -> dict[str, Any]:
     arr = np.asarray(samples_ms, dtype=np.float64)
     return {
         "warmup_first_ms": round(float(warmup_first_ms), 3),
@@ -627,7 +658,7 @@ def compute_latency_stats(warmup_first_ms: float, samples_ms: list[float]) -> di
         "min_ms": round(float(np.min(arr)), 3),
         "max_ms": round(float(np.max(arr)), 3),
         "iters": int(len(samples_ms)),
-        "compute_units": "ALL",
+        "compute_units": compute_units,
     }
 
 
@@ -641,25 +672,30 @@ def verify_and_benchmark_rvm(
     ref_fgr: np.ndarray | None = None,
     ref_pha: np.ndarray | None = None,
 ) -> dict[str, Any]:
+    inputs_meta, outputs_meta = read_compiled_metadata_io(mlmodelc_path)
+    in_by_name = {x["name"]: x for x in inputs_meta}
+    out_names = {x["name"] for x in outputs_meta}
     if r_shapes is None:
-        inputs_meta, _ = read_compiled_metadata_io(mlmodelc_path)
-        by_name = {x["name"]: tuple(x["shape"]) for x in inputs_meta}
-        r_shapes = [by_name[f"r{i}i"] for i in (1, 2, 3, 4)]
+        r_shapes = [tuple(in_by_name[f"r{i}i"]["shape"]) for i in (1, 2, 3, 4)]
 
-    print(f"    verifying {mlmodelc_path.name} with ct.ComputeUnit.ALL...")
+    src_dtype_str = in_by_name.get("src", {}).get("dtype", "float32")
+    in_dtype = np.float16 if src_dtype_str == "float16" else np.float32
+    has_fgr = "fgr" in out_names
+
+    print(f"    verifying {mlmodelc_path.name} with ct.ComputeUnit.CPU_AND_GPU (dtype={src_dtype_str}, fgr={has_fgr})...")
     t_load0 = time.perf_counter()
-    model = ct.models.CompiledMLModel(str(mlmodelc_path), compute_units=ct.ComputeUnit.ALL)
+    model = ct.models.CompiledMLModel(str(mlmodelc_path), compute_units=ct.ComputeUnit.CPU_AND_GPU)
     load_ms = (time.perf_counter() - t_load0) * 1000.0
 
     # 3 sequential frames passing r1o..r4o -> r1i..r4i
-    r_state = [np.zeros(s, dtype=np.float32) for s in r_shapes]
+    r_state = [np.zeros(s, dtype=in_dtype) for s in r_shapes]
     frame_stats = []
     first_frame_out = None
     first_call_ms = 0.0
     prev_pha = None
 
     for idx in range(3):
-        src = make_synthetic_frame(height, width, idx)
+        src = make_synthetic_frame(height, width, idx).astype(in_dtype, copy=False)
         feed = {
             "src": src,
             "r1i": r_state[0],
@@ -674,17 +710,30 @@ def verify_and_benchmark_rvm(
             first_call_ms = dt_ms
             first_frame_out = out
 
-        expected_keys = {"fgr", "pha", "r1o", "r2o", "r3o", "r4o"}
+        expected_keys = {"pha", "r1o", "r2o", "r3o", "r4o"}
+        if has_fgr:
+            expected_keys.add("fgr")
         missing = expected_keys - set(out.keys())
         if missing:
             raise RuntimeError(f"{mlmodelc_path.name} missing outputs: {sorted(missing)}")
 
-        fgr = np.asarray(out["fgr"])
-        pha = np.asarray(out["pha"])
+        pha = np.asarray(out["pha"], dtype=np.float32)
         next_r = [np.asarray(out[f"r{i}o"]) for i in (1, 2, 3, 4)]
 
-        if fgr.shape != (1, 3, height, width):
-            raise RuntimeError(f"Bad fgr shape: {fgr.shape}")
+        if has_fgr:
+            fgr = np.asarray(out["fgr"], dtype=np.float32)
+            if fgr.shape != (1, 3, height, width):
+                raise RuntimeError(f"Bad fgr shape: {fgr.shape}")
+            if not np.all(np.isfinite(fgr)):
+                raise RuntimeError(f"Non-finite values in fgr on frame {idx}")
+            fgr_min, fgr_max = float(fgr.min()), float(fgr.max())
+            if fgr_min < -1e-3 or fgr_max > 1.0 + 1e-3:
+                raise RuntimeError(
+                    f"{mlmodelc_path.name} fgr out of [0,1] bounds on frame {idx}: [{fgr_min}, {fgr_max}]"
+                )
+        else:
+            fgr_min, fgr_max = None, None
+
         if pha.shape != (1, 1, height, width):
             raise RuntimeError(f"Bad pha shape: {pha.shape}")
         for i, (arr, exp_shape) in enumerate(zip(next_r, r_shapes), start=1):
@@ -693,56 +742,50 @@ def verify_and_benchmark_rvm(
             if not np.all(np.isfinite(arr)):
                 raise RuntimeError(f"Non-finite values in r{i}o on frame {idx}")
 
-        if not np.all(np.isfinite(fgr)):
-            raise RuntimeError(f"Non-finite values in fgr on frame {idx}")
         if not np.all(np.isfinite(pha)):
             raise RuntimeError(f"Non-finite values in pha on frame {idx}")
 
-        fgr_min, fgr_max = float(fgr.min()), float(fgr.max())
         pha_min, pha_max = float(pha.min()), float(pha.max())
         if pha_min < -1e-3 or pha_max > 1.0 + 1e-3:
             raise RuntimeError(
                 f"{mlmodelc_path.name} pha out of [0,1] bounds on frame {idx}: [{pha_min}, {pha_max}]"
             )
-        if fgr_min < -1e-3 or fgr_max > 1.0 + 1e-3:
-            raise RuntimeError(
-                f"{mlmodelc_path.name} fgr out of [0,1] bounds on frame {idx}: [{fgr_min}, {fgr_max}]"
-            )
 
-        r_norms = [round(float(np.linalg.norm(arr)), 4) for arr in next_r]
+        r_norms = [round(float(np.linalg.norm(arr.astype(np.float32))), 4) for arr in next_r]
         if all(n == 0.0 for n in r_norms):
             raise RuntimeError(f"{mlmodelc_path.name} recurrent states stayed all zero on frame {idx}")
 
         pha_delta = float(np.mean(np.abs(pha - prev_pha))) if prev_pha is not None else None
         prev_pha = pha.copy()
-        r_state = [arr.astype(np.float32, copy=False) for arr in next_r]
-        frame_stats.append(
-            {
-                "frame": idx,
-                "fgr_min": round(fgr_min, 5),
-                "fgr_max": round(fgr_max, 5),
-                "pha_min": round(pha_min, 5),
-                "pha_max": round(pha_max, 5),
-                "pha_mean": round(float(pha.mean()), 5),
-                "r_norms": r_norms,
-                "pha_mean_abs_delta_from_prev": round(pha_delta, 6) if pha_delta is not None else None,
-            }
-        )
+        r_state = [arr.astype(in_dtype, copy=False) for arr in next_r]
+        entry_stat: dict[str, Any] = {
+            "frame": idx,
+            "pha_min": round(pha_min, 5),
+            "pha_max": round(pha_max, 5),
+            "pha_mean": round(float(pha.mean()), 5),
+            "r_norms": r_norms,
+            "pha_mean_abs_delta_from_prev": round(pha_delta, 6) if pha_delta is not None else None,
+        }
+        if fgr_min is not None and fgr_max is not None:
+            entry_stat["fgr_min"] = round(fgr_min, 5)
+            entry_stat["fgr_max"] = round(fgr_max, 5)
+        frame_stats.append(entry_stat)
 
     parity = None
-    if ref_fgr is not None and ref_pha is not None and first_frame_out is not None:
-        cm_fgr = np.asarray(first_frame_out["fgr"])
-        cm_pha = np.asarray(first_frame_out["pha"])
+    if ref_pha is not None and first_frame_out is not None:
+        cm_pha = np.asarray(first_frame_out["pha"], dtype=np.float32)
         parity = {
-            "fgr_mae": round(float(np.mean(np.abs(cm_fgr - ref_fgr))), 6),
-            "fgr_max_abs_diff": round(float(np.max(np.abs(cm_fgr - ref_fgr))), 6),
             "pha_mae": round(float(np.mean(np.abs(cm_pha - ref_pha))), 6),
             "pha_max_abs_diff": round(float(np.max(np.abs(cm_pha - ref_pha))), 6),
         }
+        if has_fgr and ref_fgr is not None:
+            cm_fgr = np.asarray(first_frame_out["fgr"], dtype=np.float32)
+            parity["fgr_mae"] = round(float(np.mean(np.abs(cm_fgr - ref_fgr))), 6)
+            parity["fgr_max_abs_diff"] = round(float(np.max(np.abs(cm_fgr - ref_fgr))), 6)
 
     # Additional warmup + steady-state timing loop passing recurrent state.
-    bench_src = make_synthetic_frame(height, width, 1)
-    bench_r = [np.zeros(s, dtype=np.float32) for s in r_shapes]
+    bench_src = make_synthetic_frame(height, width, 1).astype(in_dtype, copy=False)
+    bench_r = [np.zeros(s, dtype=in_dtype) for s in r_shapes]
     for _ in range(max(warmup - 3, 2)):
         out = model.predict(
             {
@@ -753,7 +796,7 @@ def verify_and_benchmark_rvm(
                 "r4i": bench_r[3],
             }
         )
-        bench_r = [np.asarray(out[f"r{i}o"]).astype(np.float32, copy=False) for i in (1, 2, 3, 4)]
+        bench_r = [np.asarray(out[f"r{i}o"]).astype(in_dtype, copy=False) for i in (1, 2, 3, 4)]
 
     samples_ms: list[float] = []
     for _ in range(iters):
@@ -767,9 +810,9 @@ def verify_and_benchmark_rvm(
         t0 = time.perf_counter()
         out = model.predict(feed)
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        bench_r = [np.asarray(out[f"r{i}o"]).astype(np.float32, copy=False) for i in (1, 2, 3, 4)]
+        bench_r = [np.asarray(out[f"r{i}o"]).astype(in_dtype, copy=False) for i in (1, 2, 3, 4)]
 
-    latency = compute_latency_stats(first_call_ms, samples_ms)
+    latency = compute_latency_stats(first_call_ms, samples_ms, compute_units="CPU_AND_GPU")
     latency["load_ms"] = round(load_ms, 3)
 
     print(
@@ -778,9 +821,10 @@ def verify_and_benchmark_rvm(
         f"pha=[{frame_stats[-1]['pha_min']}, {frame_stats[-1]['pha_max']}]"
     )
     if parity is not None:
+        extra = f" fgr_mae={parity['fgr_mae']}" if "fgr_mae" in parity else ""
         print(
             f"       parity vs PyTorch FP32: pha_mae={parity['pha_mae']} "
-            f"pha_max={parity['pha_max_abs_diff']} fgr_mae={parity['fgr_mae']}"
+            f"pha_max={parity['pha_max_abs_diff']}{extra}"
         )
 
     return {
@@ -804,16 +848,20 @@ def verify_and_benchmark_dav2(
     iters: int = 30,
     ref_depth: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    print(f"    verifying {mlmodelc_path.name} with ct.ComputeUnit.ALL...")
+    inputs_meta, _ = read_compiled_metadata_io(mlmodelc_path)
+    img_dtype_str = next((x["dtype"] for x in inputs_meta if x["name"] == "image"), "float32")
+    in_dtype = np.float16 if img_dtype_str == "float16" else np.float32
+
+    print(f"    verifying {mlmodelc_path.name} with ct.ComputeUnit.CPU_AND_NE (dtype={img_dtype_str})...")
     t_load0 = time.perf_counter()
-    model = ct.models.CompiledMLModel(str(mlmodelc_path), compute_units=ct.ComputeUnit.ALL)
+    model = ct.models.CompiledMLModel(str(mlmodelc_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
     load_ms = (time.perf_counter() - t_load0) * 1000.0
 
     frame_stats = []
     first_depth = None
     first_call_ms = 0.0
     for idx in range(3):
-        img = make_synthetic_frame(height, width, idx)
+        img = make_synthetic_frame(height, width, idx).astype(in_dtype, copy=False)
         t0 = time.perf_counter()
         out = model.predict({"image": img})
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -821,7 +869,7 @@ def verify_and_benchmark_dav2(
             first_call_ms = dt_ms
         if "depth" not in out:
             raise RuntimeError(f"{mlmodelc_path.name} missing output 'depth', got {list(out.keys())}")
-        depth = np.asarray(out["depth"])
+        depth = np.asarray(out["depth"], dtype=np.float32)
         if depth.shape != (1, 1, height, width):
             raise RuntimeError(f"Bad depth shape: {depth.shape}, expected (1, 1, {height}, {width})")
         if not np.all(np.isfinite(depth)):
@@ -852,7 +900,7 @@ def verify_and_benchmark_dav2(
             "pearson_corr": round(corr, 6),
         }
 
-    bench_img = make_synthetic_frame(height, width, 1)
+    bench_img = make_synthetic_frame(height, width, 1).astype(in_dtype, copy=False)
     for _ in range(max(warmup - 3, 2)):
         model.predict({"image": bench_img})
 
@@ -862,7 +910,7 @@ def verify_and_benchmark_dav2(
         model.predict({"image": bench_img})
         samples_ms.append((time.perf_counter() - t0) * 1000.0)
 
-    latency = compute_latency_stats(first_call_ms, samples_ms)
+    latency = compute_latency_stats(first_call_ms, samples_ms, compute_units="CPU_AND_NE")
     latency["load_ms"] = round(load_ms, 3)
 
     print(
