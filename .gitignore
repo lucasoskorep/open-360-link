@@ -6,6 +6,7 @@
 /macos/Open360LinkStudio/build/
 *.mlpackage/
 *.mlmodelc/
+.notebooklm.json
 .DS_Store
 *.log
 *.swp

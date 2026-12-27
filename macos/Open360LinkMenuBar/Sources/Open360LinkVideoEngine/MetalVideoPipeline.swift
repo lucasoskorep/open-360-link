@@ -947,18 +947,18 @@ public final class MetalVideoPipeline {
         case .none:
             break
         case .gaussianBlur:
-            let radius = max(1, Int32(round(intensity * 24.0)))
-            let sigma = max(1.0, Float(radius) * 0.45)
+            let radius = max(1, Int32(round(intensity * 32.0)))
+            let sigma = max(1.0, Float(radius) * 0.52)
             var bp = BlurParams(radius: radius, sigma: sigma)
             encode2D(commandBuffer: commandBuffer, pipeline: pMaskedBlurH, textures: [fgSource, alpha, blurHTex!], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: width, height: height)
             encode2D(commandBuffer: commandBuffer, pipeline: pMaskedBlurV, textures: [blurHTex!, backdropOut], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: width, height: height)
         case .depthBokeh:
             var kp = BokehParams(
-                maxRadius: max(2.0, intensity * 26.0),
+                maxRadius: max(2.0, intensity * 36.0),
                 focusDepth: 0.72,
                 focalRange: 0.14,
                 specularBoost: 0.65,
-                sampleCount: 36,
+                sampleCount: 48,
                 hasDepth: depthTex != nil ? 1.0 : 0.0
             )
             encode2D(

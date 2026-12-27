@@ -428,6 +428,9 @@ final class VideoEngineTests: XCTestCase {
     }
 
     func testCompiledCoreMLModelsLoadAndRunEndToEnd() throws {
+        XCTAssertEqual(VideoPipelineConfig.default.backgroundStyle, .depthBokeh)
+        XCTAssertEqual(VideoPipelineConfig.default.blurIntensity, 0.72, accuracy: 0.001)
+
         let pipeline = try makePipeline()
         let gen = SyntheticFrameGenerator(width: 640, height: 360)
         let frame0 = try gen.makeFrame(frameIndex: 0)

@@ -432,6 +432,61 @@ public struct StudioWindowView: View {
     private var controlsSidebar: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                sidebarSection("Quick Presets") {
+                    HStack(spacing: 6) {
+                        presetButton(
+                            title: "Studio 30",
+                            isActive: studioVM.config.captureProfile == .studio4KTo1080p30
+                                && studioVM.config.primaryMattingEngine == .rvm960x540
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: "4K→1080p30, RVM 960×540, Depth Bokeh (0.72)"
+                        ) {
+                            applyPreset(
+                                profile: .studio4KTo1080p30,
+                                engine: .rvm960x540,
+                                background: .depthBokeh,
+                                blurIntensity: 0.72,
+                                label: "Studio 30"
+                            )
+                        }
+
+                        presetButton(
+                            title: "Smooth 60",
+                            isActive: studioVM.config.captureProfile == .smooth1080p60
+                                && studioVM.config.primaryMattingEngine == .rvm512x288
+                                && studioVM.config.backgroundStyle == .gaussianBlur,
+                            help: "1080p60, RVM 512×288, Gaussian Blur (0.72)"
+                        ) {
+                            applyPreset(
+                                profile: .smooth1080p60,
+                                engine: .rvm512x288,
+                                background: .gaussianBlur,
+                                blurIntensity: 0.72,
+                                label: "Smooth 60"
+                            )
+                        }
+
+                        presetButton(
+                            title: "Crisp / Objects",
+                            isActive: studioVM.config.captureProfile == .studio4KTo1080p30
+                                && studioVM.config.primaryMattingEngine == .visionForegroundInstance
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: MattingEngineChoice.visionForegroundInstance.isAvailable
+                                ? "4K→1080p30, Vision ForegroundInstance, Depth Bokeh (0.72)"
+                                : "Requires macOS 14 or newer"
+                        ) {
+                            applyPreset(
+                                profile: .studio4KTo1080p30,
+                                engine: .visionForegroundInstance,
+                                background: .depthBokeh,
+                                blurIntensity: 0.72,
+                                label: "Crisp / Objects"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.visionForegroundInstance.isAvailable)
+                    }
+                }
+
                 sidebarSection("Capture") {
                     Picker("Profile", selection: Binding(
                         get: { studioVM.config.captureProfile },
@@ -656,6 +711,46 @@ public struct StudioWindowView: View {
             }
             .padding(12)
         }
+    }
+
+    private func presetButton(
+        title: String,
+        isActive: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+        }
+        .buttonStyle(.bordered)
+        .tint(isActive ? brandGreen : nil)
+        .controlSize(.small)
+        .help(help)
+    }
+
+    private func applyPreset(
+        profile: CaptureProfile,
+        engine: MattingEngineChoice,
+        background: Open360LinkVideoEngine.BackgroundStyle,
+        blurIntensity: Float,
+        label: String
+    ) {
+        let profileChanged = studioVM.config.captureProfile != profile
+        studioVM.config.captureProfile = profile
+        studioVM.config.primaryMattingEngine = engine
+        studioVM.config.backgroundStyle = background
+        studioVM.config.blurIntensity = blurIntensity
+        studioVM.config.guidedFilterEnabled = true
+        studioVM.config.temporalEMAEnabled = true
+        studioVM.config.spillRemovalEnabled = true
+        if profileChanged {
+            studioVM.restartCaptureIfRunning()
+        }
+        studioVM.showStatus("Applied preset: \(label)")
     }
 
     private func sidebarSection<Content: View>(

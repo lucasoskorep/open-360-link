@@ -259,7 +259,7 @@ struct EvalConfig {
             primaryMattingEngine: engine,
             secondaryMattingEngine: .off,
             backgroundStyle: backgroundStyle,
-            blurIntensity: 0.60,
+            blurIntensity: 0.72,
             guidedFilterEnabled: guided,
             guidedKernelDiameter: 9,
             guidedEpsilon: 0.002,
@@ -290,6 +290,14 @@ func buildEvalConfigs(includeInstance: Bool) -> [EvalConfig] {
     ]
 
     if MattingEngineChoice.rvm960x540.isAvailable {
+        list.append(EvalConfig(
+            name: "RVM 960x540 + Depth Bokeh",
+            engine: .rvm960x540,
+            guided: true,
+            ema: true,
+            spill: true,
+            backgroundStyle: .depthBokeh
+        ))
         list.append(EvalConfig(
             name: "RVM 960x540 + Guided + EMA + Spill",
             engine: .rvm960x540,
@@ -356,12 +364,25 @@ final class FrameCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var frames: [CVPixelBuffer] = []
     private let maxFrames: Int
+    private var warmupRemaining: Int
 
-    init(maxFrames: Int) {
+    init(maxFrames: Int, warmupFrames: Int = 0) {
         self.maxFrames = maxFrames
+        self.warmupRemaining = warmupFrames
     }
 
     func append(_ pb: CVPixelBuffer) {
+        lock.lock()
+        if warmupRemaining > 0 {
+            warmupRemaining -= 1
+            lock.unlock()
+            return
+        }
+        guard frames.count < maxFrames else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         guard let copy = deepCopyPixelBuffer(pb) else { return }
         lock.lock()
         if frames.count < maxFrames {
@@ -442,11 +463,12 @@ func captureBurst(
     maxFrames: Int
 ) throws -> (frames: [CVPixelBuffer], codecName: String) {
     let engine = CaptureSessionEngine()
-    let collector = FrameCollector(maxFrames: maxFrames)
+    let collector = FrameCollector(maxFrames: maxFrames, warmupFrames: 3)
     engine.onFrame = { pb, _, _ in
         collector.append(pb)
     }
     try engine.start(device: device, profile: profile, wirePreference: wirePreference)
+    Thread.sleep(forTimeInterval: 0.5)
     let deadline = Date().addingTimeInterval(durationSeconds)
     while Date() < deadline && collector.count() < maxFrames {
         Thread.sleep(forTimeInterval: 0.05)
