@@ -1,0 +1,1341 @@
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ImageIO
+import Metal
+import MetalPerformanceShaders
+#if canImport(MetalFX)
+import MetalFX
+#endif
+
+// Shader uniform structs matching `MetalVideoShaders.metal` layout exactly.
+private struct TemporalEMAParams {
+    var staticWeight: Float
+    var motionWeight: Float
+    var lowMotionThreshold: Float
+    var highMotionThreshold: Float
+    var reset: UInt32
+}
+
+private struct SpillParams {
+    var strength: Float
+    var radius: Int32
+    var lowThreshold: Float
+    var highThreshold: Float
+}
+
+private struct BlurParams {
+    var radius: Int32
+    var sigma: Float
+}
+
+private struct BokehParams {
+    var maxRadius: Float
+    var focusDepth: Float
+    var focalRange: Float
+    var specularBoost: Float
+    var sampleCount: Int32
+    var hasDepth: Float
+}
+
+private struct CompositeParams {
+    var rimLightStrength: Float
+    var hasBackdrop: UInt32
+}
+
+private struct DenoiseParams {
+    var strength: Float
+    var spatialSigma: Float
+    var rangeSigma: Float
+    var motionThreshold: Float
+    var reset: UInt32
+}
+
+private struct SkinSmoothParams {
+    var strength: Float
+    var spatialSigma: Float
+    var rangeSigma: Float
+    var hasFaceMask: UInt32
+}
+
+private struct SharpenParams {
+    var amount: Float
+    var clampLimit: Float
+}
+
+private struct LUTParams {
+    var domainMin: SIMD3<Float>
+    var domainMax: SIMD3<Float>
+    var size: Float
+    var intensity: Float
+}
+
+private struct ScaleParams {
+    var srcWidth: UInt32
+    var srcHeight: UInt32
+    var dstWidth: UInt32
+    var dstHeight: UInt32
+}
+
+private struct ABComparisonParams {
+    var mode: Int32
+    var splitX: Float
+    var dividerWidthPx: Float
+}
+
+/// Complete Metal + CoreML + MPS + MetalFX studio video processing pipeline.
+public final class MetalVideoPipeline {
+    public let device: MTLDevice
+    public let commandQueue: MTLCommandQueue
+
+    private let lock = NSLock()
+    private var textureCache: CVMetalTextureCache?
+
+    // Compute pipelines
+    private let pYCbCr420ToRGBA: MTLComputePipelineState
+    private let pYCbCr422ToRGBA: MTLComputePipelineState
+    private let pBGRAPassthrough: MTLComputePipelineState
+    private let pBilinearResize: MTLComputePipelineState
+    private let pRGBAToBGRAOutput: MTLComputePipelineState
+    private let pTemporalEMA: MTLComputePipelineState
+    private let pSpillDecontam: MTLComputePipelineState
+    private let pMaskedBlurH: MTLComputePipelineState
+    private let pMaskedBlurV: MTLComputePipelineState
+    private let pDepthBokeh: MTLComputePipelineState
+    private let pComposite: MTLComputePipelineState
+    private let pLowLightDenoise: MTLComputePipelineState
+    private let pSkinSmooth: MTLComputePipelineState
+    private let pSharpen: MTLComputePipelineState
+    private let pApplyLUT: MTLComputePipelineState
+    private let pLanczosDownsample: MTLComputePipelineState
+    private let pABComparison: MTLComputePipelineState
+
+    // Backends
+    private var primaryBackend: MattingBackend?
+    private var primaryChoice: MattingEngineChoice = .off
+    private var secondaryBackend: MattingBackend?
+    private var secondaryChoice: MattingEngineChoice = .off
+    private let depthBackend = CoreMLDepthBackend()
+    private let faceMaskGenerator = FaceMaskGenerator()
+
+    // Cached LUTs and custom backdrops
+    private var cachedLUTChoice: CubeLUTChoice?
+    private var cachedLUT: LoadedCubeLUT?
+    private var cachedBackdropURL: URL?
+    private var cachedBackdropTexture: MTLTexture?
+    private var cachedBackdropVideoReader: VideoFileFrameReader?
+
+    // Working textures & history
+    private var rawFullTex: MTLTexture?
+    private var workRawTex: MTLTexture?
+    private var denoisedTex: MTLTexture?
+    private var prevDenoisedTex: MTLTexture?
+    private var skinTex: MTLTexture?
+    private var sharpTex: MTLTexture?
+
+    private var alphaUpsampledA: MTLTexture?
+    private var alphaGuidedA: MTLTexture?
+    private var alphaEMAA: MTLTexture?
+    private var prevAlphaA: MTLTexture?
+    private var prevLumaRefTex: MTLTexture?
+
+    private var alphaUpsampledB: MTLTexture?
+    private var alphaGuidedB: MTLTexture?
+    private var alphaEMAB: MTLTexture?
+    private var prevAlphaB: MTLTexture?
+
+    private var guidedCoeffsTex: MTLTexture?
+    private var decontamATex: MTLTexture?
+    private var decontamBTex: MTLTexture?
+    private var blurHTex: MTLTexture?
+    private var backdropWorkTex: MTLTexture?
+    private var compATex: MTLTexture?
+    private var compBTex: MTLTexture?
+    private var lutOutTex: MTLTexture?
+    private var finalABTex: MTLTexture?
+    private var scaledOutTex: MTLTexture?
+
+    private var guidedFilter: MPSImageGuidedFilter?
+    private var guidedDiameter: Int = 0
+
+    #if canImport(MetalFX)
+    private var spatialScaler: MTLFXSpatialScaler?
+    private var scalerDims: (Int, Int, Int, Int) = (0, 0, 0, 0)
+    #endif
+
+    // Reusable 1x1 fallback textures
+    private let dummySingleTex: MTLTexture
+    private let dummyRGBATex: MTLTexture
+
+    // IOSurface-backed BGRA output pool
+    private var outputPool: CVPixelBufferPool?
+    private var outputPoolDims: (Int, Int) = (0, 0)
+
+    // State & telemetry
+    private var hasHistory: Bool = false
+    private var lastFrameDims: (Int, Int) = (0, 0)
+    private var lastProfile: CaptureProfile?
+    private var lastFrameTimestamp: CFAbsoluteTime = 0
+    private var smoothedFPS: Double = 0
+
+    public init(device: MTLDevice? = nil) throws {
+        guard let dev = device ?? MTLCreateSystemDefaultDevice() else {
+            throw VideoEngineError.metalDeviceUnavailable
+        }
+        guard let queue = dev.makeCommandQueue() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        self.device = dev
+        self.commandQueue = queue
+
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
+        self.textureCache = cache
+
+        let source = try Self.loadMetalShaderSource()
+        let library = try dev.makeLibrary(source: source, options: nil)
+
+        self.pYCbCr420ToRGBA = try Self.makePipeline(device: dev, library: library, name: "ycbcrBiPlanarBT709ToRGBA")
+        self.pYCbCr422ToRGBA = try Self.makePipeline(device: dev, library: library, name: "ycbcr422BT709ToRGBA")
+        self.pBGRAPassthrough = try Self.makePipeline(device: dev, library: library, name: "bgraPassthroughToRGBA")
+        self.pBilinearResize = try Self.makePipeline(device: dev, library: library, name: "bilinearResizeRGBA")
+        self.pRGBAToBGRAOutput = try Self.makePipeline(device: dev, library: library, name: "rgbaToBGRAOutput")
+        self.pTemporalEMA = try Self.makePipeline(device: dev, library: library, name: "motionAdaptiveTemporalEMA")
+        self.pSpillDecontam = try Self.makePipeline(device: dev, library: library, name: "foregroundSpillDecontamination")
+        self.pMaskedBlurH = try Self.makePipeline(device: dev, library: library, name: "foregroundMaskedBlurH")
+        self.pMaskedBlurV = try Self.makePipeline(device: dev, library: library, name: "foregroundMaskedBlurV")
+        self.pDepthBokeh = try Self.makePipeline(device: dev, library: library, name: "depthAwareOpticalBokeh")
+        self.pComposite = try Self.makePipeline(device: dev, library: library, name: "compositeBackdrop")
+        self.pLowLightDenoise = try Self.makePipeline(device: dev, library: library, name: "lowLightTemporalBilateralDenoise")
+        self.pSkinSmooth = try Self.makePipeline(device: dev, library: library, name: "faceMaskedSkinSmooth")
+        self.pSharpen = try Self.makePipeline(device: dev, library: library, name: "unsharpMaskLuminance")
+        self.pApplyLUT = try Self.makePipeline(device: dev, library: library, name: "apply3DLUT")
+        self.pLanczosDownsample = try Self.makePipeline(device: dev, library: library, name: "lanczosDownsample")
+        self.pABComparison = try Self.makePipeline(device: dev, library: library, name: "abComparisonComposite")
+
+        let d1 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
+        d1.usage = [.shaderRead]
+        d1.storageMode = .shared
+        guard let single = dev.makeTexture(descriptor: d1) else {
+            throw VideoEngineError.textureCreationFailed("dummy single texture")
+        }
+        var oneHalf: UInt16 = Float16(1.0).bitPattern
+        single.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &oneHalf, bytesPerRow: 2)
+        self.dummySingleTex = single
+
+        let d4 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false)
+        d4.usage = [.shaderRead]
+        d4.storageMode = .shared
+        guard let rgba = dev.makeTexture(descriptor: d4) else {
+            throw VideoEngineError.textureCreationFailed("dummy rgba texture")
+        }
+        var blackHalf: [UInt16] = [0, 0, 0, Float16(1.0).bitPattern]
+        rgba.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &blackHalf, bytesPerRow: 8)
+        self.dummyRGBATex = rgba
+    }
+
+    /// True if MetalFX spatial upscaling is supported on this GPU.
+    public var supportsMetalFX: Bool {
+        #if canImport(MetalFX)
+        return MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        #else
+        return false
+        #endif
+    }
+
+    /// Reset all recurrent matting states, temporal EMA history, denoiser history, depth, and face caches.
+    public func resetState() {
+        lock.lock()
+        defer { lock.unlock() }
+        resetStateLocked()
+    }
+
+    private func resetStateLocked() {
+        primaryBackend?.reset()
+        secondaryBackend?.reset()
+        depthBackend.reset()
+        faceMaskGenerator.reset()
+        hasHistory = false
+        lastFrameDims = (0, 0)
+    }
+
+    /// Process a single `CVPixelBuffer` (`420v`, `2vuy`, or `BGRA`) through the studio Metal pipeline.
+    public func processPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer,
+        config: VideoPipelineConfig = .default,
+        presentationTime: CMTime = .zero,
+        sink: (any VideoFrameSink)? = nil
+    ) throws -> ProcessedFrameOutput {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let totalStart = CFAbsoluteTimeGetCurrent()
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        let wireCodec = fourCCString(fmt)
+
+        if lastProfile != config.captureProfile {
+            resetStateLocked()
+            lastProfile = config.captureProfile
+        }
+
+        // Determine working resolution:
+        // - For `studio4KTo1080p30`, downsample 4K input cleanly via Lanczos-3 to 1080p before matting/IQ
+        // - For `metalfx1080p60To4K`, run matting/IQ at native input res, then upscale to output 4K via MetalFX
+        let workW: Int
+        let workH: Int
+        if config.captureProfile.usesLanczosDownsample && (srcW > config.captureProfile.outputWidth || srcH > config.captureProfile.outputHeight) {
+            workW = config.captureProfile.outputWidth
+            workH = config.captureProfile.outputHeight
+        } else {
+            workW = srcW
+            workH = srcH
+        }
+
+        let outW: Int
+        let outH: Int
+        if config.captureProfile.usesMetalFXUpscale && (workW < config.captureProfile.outputWidth || workH < config.captureProfile.outputHeight) {
+            outW = config.captureProfile.outputWidth
+            outH = config.captureProfile.outputHeight
+        } else {
+            outW = workW
+            outH = workH
+        }
+
+        if lastFrameDims != (workW, workH) {
+            hasHistory = false
+            lastFrameDims = (workW, workH)
+        }
+
+        // Allocate/reuse working textures
+        rawFullTex = try ensureTex(rawFullTex, width: srcW, height: srcH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        workRawTex = try ensureTex(workRawTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        denoisedTex = try ensureTex(denoisedTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        prevDenoisedTex = try ensureTex(prevDenoisedTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        skinTex = try ensureTex(skinTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        sharpTex = try ensureTex(sharpTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        prevLumaRefTex = try ensureTex(prevLumaRefTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+
+        alphaUpsampledA = try ensureTex(alphaUpsampledA, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        alphaGuidedA = try ensureTex(alphaGuidedA, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        alphaEMAA = try ensureTex(alphaEMAA, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        prevAlphaA = try ensureTex(prevAlphaA, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        guidedCoeffsTex = try ensureTex(guidedCoeffsTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        decontamATex = try ensureTex(decontamATex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        blurHTex = try ensureTex(blurHTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        backdropWorkTex = try ensureTex(backdropWorkTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        compATex = try ensureTex(compATex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        lutOutTex = try ensureTex(lutOutTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        finalABTex = try ensureTex(finalABTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+
+        let needDual = (config.comparisonMode == .dualModelAB && config.secondaryMattingEngine != .off)
+        if needDual {
+            alphaUpsampledB = try ensureTex(alphaUpsampledB, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+            alphaGuidedB = try ensureTex(alphaGuidedB, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+            alphaEMAB = try ensureTex(alphaEMAB, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+            prevAlphaB = try ensureTex(prevAlphaB, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+            decontamBTex = try ensureTex(decontamBTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+            compBTex = try ensureTex(compBTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        }
+
+        // Sync matting backends
+        primaryBackend = updateBackend(existing: primaryBackend, currentChoice: &primaryChoice, target: config.primaryMattingEngine)
+        if config.secondaryMattingEngine != .off {
+            secondaryBackend = updateBackend(existing: secondaryBackend, currentChoice: &secondaryChoice, target: config.secondaryMattingEngine)
+        } else {
+            secondaryBackend = nil
+            secondaryChoice = .off
+        }
+
+        // Run CPU/CoreML/Vision inference BEFORE encoding GPU compositing
+        var mattingMs = 0.0
+        var secondaryMattingMs = 0.0
+        var depthMs = 0.0
+        var rawAlphaATex: MTLTexture?
+        var rawAlphaBTex: MTLTexture?
+        var depthTex: MTLTexture?
+        var faceMaskTex: MTLTexture?
+        var modelAName = config.primaryMattingEngine.shortName
+        var modelBName = config.secondaryMattingEngine.shortName
+
+        if let primary = primaryBackend, primary.isAvailable {
+            let res = try primary.computeAlpha(sourcePixelBuffer: pixelBuffer, commandQueue: commandQueue, device: device)
+            rawAlphaATex = res.texture
+            mattingMs = res.elapsedMs
+            modelAName = primary.name
+        } else if config.primaryMattingEngine != .off {
+            modelAName = "\(config.primaryMattingEngine.shortName) (missing)"
+        }
+
+        if needDual, let secondary = secondaryBackend, secondary.isAvailable {
+            let res = try secondary.computeAlpha(sourcePixelBuffer: pixelBuffer, commandQueue: commandQueue, device: device)
+            rawAlphaBTex = res.texture
+            secondaryMattingMs = res.elapsedMs
+            modelBName = secondary.name
+        } else if config.secondaryMattingEngine != .off && !secondaryBackendReady() {
+            modelBName = "\(config.secondaryMattingEngine.shortName) (missing)"
+        }
+
+        if case .depthBokeh = config.backgroundStyle, rawAlphaATex != nil {
+            let dRes = try depthBackend.estimateDepth(
+                sourcePixelBuffer: pixelBuffer,
+                device: device,
+                updateInterval: config.depthUpdateInterval
+            )
+            depthTex = dRes.texture
+            depthMs = dRes.elapsedMs
+        }
+
+        if config.skinRetouchEnabled && config.skinRetouchStrength > 0.001 {
+            faceMaskTex = faceMaskGenerator.generateMask(
+                sourcePixelBuffer: pixelBuffer,
+                device: device,
+                updateInterval: config.faceMaskUpdateInterval
+            )
+        }
+
+        // Load LUT & custom backdrop if configured
+        let loadedLUT = try resolveLUT(choice: config.lutChoice)
+        let customBackdrop = try resolveCustomBackdrop(style: config.backgroundStyle)
+
+        // Prepare Metal command buffer
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+
+        // Retain any CVMetalTexture wrappers until command buffer commits & completes
+        var retainedCVTextures: [CVMetalTexture] = []
+
+        // Stage 1: Color conversion (420v / 2vuy / BGRA -> RGBA16F)
+        try encodeColorConversion(
+            pixelBuffer: pixelBuffer,
+            dst: rawFullTex!,
+            commandBuffer: cmd,
+            retained: &retainedCVTextures
+        )
+
+        // Stage 2: Optional Lanczos-3 supersampling downscale (4K -> 1080p)
+        if workW != srcW || workH != srcH {
+            var sp = ScaleParams(
+                srcWidth: UInt32(srcW),
+                srcHeight: UInt32(srcH),
+                dstWidth: UInt32(workW),
+                dstHeight: UInt32(workH)
+            )
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pLanczosDownsample,
+                textures: [rawFullTex!, workRawTex!],
+                bytes: &sp,
+                byteLength: MemoryLayout<ScaleParams>.stride,
+                width: workW,
+                height: workH
+            )
+        } else {
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pBilinearResize,
+                textures: [rawFullTex!, workRawTex!],
+                bytes: nil,
+                byteLength: 0,
+                width: workW,
+                height: workH
+            )
+        }
+
+        // Stage 3: IQ Pre-chain (low-light denoise -> skin smooth -> luminance unsharp mask)
+        var dp = DenoiseParams(
+            strength: config.lowLightDenoiseEnabled ? config.denoiseStrength : 0,
+            spatialSigma: 1.5,
+            rangeSigma: 0.08,
+            motionThreshold: 0.08,
+            reset: hasHistory ? 0 : 1
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pLowLightDenoise,
+            textures: [workRawTex!, prevDenoisedTex!, denoisedTex!],
+            bytes: &dp,
+            byteLength: MemoryLayout<DenoiseParams>.stride,
+            width: workW,
+            height: workH
+        )
+
+        var skp = SkinSmoothParams(
+            strength: config.skinRetouchEnabled ? config.skinRetouchStrength : 0,
+            spatialSigma: 2.2,
+            rangeSigma: 0.06,
+            hasFaceMask: faceMaskTex != nil ? 1 : 0
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pSkinSmooth,
+            textures: [denoisedTex!, faceMaskTex ?? dummySingleTex, skinTex!],
+            bytes: &skp,
+            byteLength: MemoryLayout<SkinSmoothParams>.stride,
+            width: workW,
+            height: workH
+        )
+
+        var shp = SharpenParams(
+            amount: config.sharpenAmount,
+            clampLimit: 0.14
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pSharpen,
+            textures: [skinTex!, sharpTex!],
+            bytes: &shp,
+            byteLength: MemoryLayout<SharpenParams>.stride,
+            width: workW,
+            height: workH
+        )
+
+        // Stage 4: Alpha refinement (Upsample -> Guided Filter -> Motion-Adaptive Temporal EMA)
+        let guidedStart = CFAbsoluteTimeGetCurrent()
+        var finalAlphaA: MTLTexture?
+        if let rawA = rawAlphaATex {
+            finalAlphaA = encodeAlphaRefinement(
+                commandBuffer: cmd,
+                rawAlpha: rawA,
+                guidanceRGB: workRawTex!,
+                upsampled: alphaUpsampledA!,
+                guided: alphaGuidedA!,
+                emaOut: alphaEMAA!,
+                prevAlpha: prevAlphaA!,
+                prevRGB: prevLumaRefTex!,
+                config: config
+            )
+        }
+
+        var finalAlphaB: MTLTexture?
+        if needDual, let rawB = rawAlphaBTex {
+            finalAlphaB = encodeAlphaRefinement(
+                commandBuffer: cmd,
+                rawAlpha: rawB,
+                guidanceRGB: workRawTex!,
+                upsampled: alphaUpsampledB!,
+                guided: alphaGuidedB!,
+                emaOut: alphaEMAB!,
+                prevAlpha: prevAlphaB!,
+                prevRGB: prevLumaRefTex!,
+                config: config
+            )
+        }
+        let guidedMs = (CFAbsoluteTimeGetCurrent() - guidedStart) * 1000.0
+
+        // Stage 5: Spill decontamination, foreground-masked blur / depth bokeh / custom backdrop & composite
+        let compStart = CFAbsoluteTimeGetCurrent()
+        let hasBackdropEffect: Bool
+        switch config.backgroundStyle {
+        case .none:
+            hasBackdropEffect = false
+        case .gaussianBlur, .depthBokeh:
+            hasBackdropEffect = true
+        case .customImage, .customVideo:
+            hasBackdropEffect = (customBackdrop != nil)
+        }
+
+        if let alphaA = finalAlphaA, hasBackdropEffect {
+            encodeSpillAndComposite(
+                commandBuffer: cmd,
+                fgSource: sharpTex!,
+                alpha: alphaA,
+                decontamOut: decontamATex!,
+                backdropOut: backdropWorkTex!,
+                compOut: compATex!,
+                customBackdrop: customBackdrop,
+                depthTex: depthTex,
+                config: config,
+                width: workW,
+                height: workH
+            )
+        } else {
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pBilinearResize,
+                textures: [sharpTex!, compATex!],
+                bytes: nil,
+                byteLength: 0,
+                width: workW,
+                height: workH
+            )
+        }
+
+        if needDual {
+            if let alphaB = finalAlphaB, hasBackdropEffect {
+                encodeSpillAndComposite(
+                    commandBuffer: cmd,
+                    fgSource: sharpTex!,
+                    alpha: alphaB,
+                    decontamOut: decontamBTex!,
+                    backdropOut: backdropWorkTex!,
+                    compOut: compBTex!,
+                    customBackdrop: customBackdrop,
+                    depthTex: depthTex,
+                    config: config,
+                    width: workW,
+                    height: workH
+                )
+            } else {
+                encode2D(
+                    commandBuffer: cmd,
+                    pipeline: pBilinearResize,
+                    textures: [sharpTex!, compBTex!],
+                    bytes: nil,
+                    byteLength: 0,
+                    width: workW,
+                    height: workH
+                )
+            }
+        }
+
+        // Stage 6: 3D .cube LUT grading
+        let lutActive = loadedLUT != nil
+        var lp = LUTParams(
+            domainMin: loadedLUT?.domainMin ?? SIMD3<Float>(0, 0, 0),
+            domainMax: loadedLUT?.domainMax ?? SIMD3<Float>(1, 1, 1),
+            size: Float(loadedLUT?.size ?? 2),
+            intensity: lutActive ? 1.0 : 0.0
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pApplyLUT,
+            textures: [compATex!, loadedLUT?.texture ?? makeFallback3DLUT(), lutOutTex!],
+            bytes: &lp,
+            byteLength: MemoryLayout<LUTParams>.stride,
+            width: workW,
+            height: workH
+        )
+
+        // Stage 7: Preview / A/B Comparison compositor
+        var abp = ABComparisonParams(
+            mode: config.comparisonMode.shaderModeIndex,
+            splitX: config.splitPosition,
+            dividerWidthPx: 2.0
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pABComparison,
+            textures: [
+                workRawTex!,
+                lutOutTex!,
+                needDual ? compBTex! : lutOutTex!,
+                finalAlphaA ?? dummySingleTex,
+                finalABTex!,
+            ],
+            bytes: &abp,
+            byteLength: MemoryLayout<ABComparisonParams>.stride,
+            width: workW,
+            height: workH
+        )
+
+        // Stage 8: Optional MetalFX 1080p -> 4K upscale
+        var finalRenderTex: MTLTexture = finalABTex!
+        if outW != workW || outH != workH {
+            scaledOutTex = try ensureTex(scaledOutTex, width: outW, height: outH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite, .renderTarget])
+            #if canImport(MetalFX)
+            if config.captureProfile.usesMetalFXUpscale && MTLFXSpatialScalerDescriptor.supportsDevice(device) {
+                let scaler = ensureSpatialScaler(inW: workW, inH: workH, outW: outW, outH: outH)
+                if let scaler = scaler {
+                    scaler.colorTexture = finalABTex!
+                    scaler.outputTexture = scaledOutTex!
+                    scaler.encode(commandBuffer: cmd)
+                    finalRenderTex = scaledOutTex!
+                } else {
+                    encode2D(commandBuffer: cmd, pipeline: pBilinearResize, textures: [finalABTex!, scaledOutTex!], bytes: nil, byteLength: 0, width: outW, height: outH)
+                    finalRenderTex = scaledOutTex!
+                }
+            } else {
+                encode2D(commandBuffer: cmd, pipeline: pBilinearResize, textures: [finalABTex!, scaledOutTex!], bytes: nil, byteLength: 0, width: outW, height: outH)
+                finalRenderTex = scaledOutTex!
+            }
+            #else
+            encode2D(commandBuffer: cmd, pipeline: pBilinearResize, textures: [finalABTex!, scaledOutTex!], bytes: nil, byteLength: 0, width: outW, height: outH)
+            finalRenderTex = scaledOutTex!
+            #endif
+        }
+
+        // Update history textures via blit copies
+        if let blit = cmd.makeBlitCommandEncoder() {
+            blit.copy(from: denoisedTex!, to: prevDenoisedTex!)
+            blit.copy(from: workRawTex!, to: prevLumaRefTex!)
+            if let a = finalAlphaA {
+                blit.copy(from: a, to: prevAlphaA!)
+            }
+            if let b = finalAlphaB {
+                blit.copy(from: b, to: prevAlphaB!)
+            }
+            blit.endEncoding()
+        }
+
+        // Export to IOSurface-backed BGRA CVPixelBuffer for sink / recorder
+        let outPB = try dequeueOutputPixelBuffer(width: outW, height: outH)
+        if let outPB = outPB, let cache = textureCache {
+            var cvTex: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                cache,
+                outPB,
+                nil,
+                .bgra8Unorm,
+                outW,
+                outH,
+                0,
+                &cvTex
+            )
+            if status == kCVReturnSuccess, let cvTex = cvTex, let dstMetalTex = CVMetalTextureGetTexture(cvTex) {
+                retainedCVTextures.append(cvTex)
+                encode2D(
+                    commandBuffer: cmd,
+                    pipeline: pRGBAToBGRAOutput,
+                    textures: [finalRenderTex, dstMetalTex],
+                    bytes: nil,
+                    byteLength: 0,
+                    width: outW,
+                    height: outH
+                )
+            }
+        }
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        _ = retainedCVTextures.count // keep alive through GPU completion
+        hasHistory = true
+
+        let compositeMs = (CFAbsoluteTimeGetCurrent() - compStart) * 1000.0
+        let totalMs = (CFAbsoluteTimeGetCurrent() - totalStart) * 1000.0
+        let now = CFAbsoluteTimeGetCurrent()
+        if lastFrameTimestamp > 0 {
+            let instFPS = 1.0 / max(1e-4, now - lastFrameTimestamp)
+            smoothedFPS = smoothedFPS == 0 ? instFPS : (smoothedFPS * 0.8 + instFPS * 0.2)
+        } else if totalMs > 0 {
+            smoothedFPS = min(120.0, 1000.0 / totalMs)
+        }
+        lastFrameTimestamp = now
+
+        if let outPB = outPB, let sink = sink {
+            sink.submitFrame(outPB, presentationTime: presentationTime)
+        }
+
+        let telemetry = FrameTelemetry(
+            fps: smoothedFPS,
+            totalMs: totalMs,
+            mattingMs: mattingMs,
+            secondaryMattingMs: secondaryMattingMs,
+            guidedMs: guidedMs,
+            depthMs: depthMs,
+            compositeMs: compositeMs,
+            width: outW,
+            height: outH,
+            wireCodec: wireCodec,
+            modelAName: modelAName,
+            modelBName: modelBName
+        )
+
+        return ProcessedFrameOutput(
+            texture: finalRenderTex,
+            pixelBuffer: outPB,
+            alphaTextureA: finalAlphaA,
+            alphaTextureB: finalAlphaB,
+            rawTexture: workRawTex!,
+            telemetry: telemetry
+        )
+    }
+
+    // MARK: - Stage Helpers (also reusable directly by unit tests)
+
+    /// Convert a `CVPixelBuffer` (`420v`, `2vuy`, `BGRA`) into an `.rgba16Float` Metal texture synchronously.
+    public func convertToRGBATexture(_ pixelBuffer: CVPixelBuffer) throws -> MTLTexture {
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let dst = try makeSharedTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        var retained: [CVMetalTexture] = []
+        try encodeColorConversion(pixelBuffer: pixelBuffer, dst: dst, commandBuffer: cmd, retained: &retained)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        _ = retained.count
+        return dst
+    }
+
+    /// Run `MPSImageGuidedFilter` + optional motion-adaptive Temporal EMA + spill decontamination.
+    public func refineEdgeAndDecontaminate(
+        rgb: MTLTexture,
+        rawAlpha: MTLTexture,
+        previousAlpha: MTLTexture? = nil,
+        previousRGB: MTLTexture? = nil,
+        guidedKernelDiameter: Int = 9,
+        guidedEpsilon: Float = 0.002,
+        enableEMA: Bool = false,
+        spillStrength: Float = 0.75
+    ) throws -> (alpha: MTLTexture, fg: MTLTexture) {
+        let w = rgb.width
+        let h = rgb.height
+        let up = try makeSharedTexture(width: w, height: h, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        let guided = try makeSharedTexture(width: w, height: h, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        let ema = try makeSharedTexture(width: w, height: h, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        let coeffs = try makeSharedTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        let fgOut = try makeSharedTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+
+        encode2D(commandBuffer: cmd, pipeline: pBilinearResize, textures: [rawAlpha, up], bytes: nil, byteLength: 0, width: w, height: h)
+
+        let filter = makeGuidedFilter(diameter: guidedKernelDiameter, epsilon: guidedEpsilon)
+        filter.encodeRegression(to: cmd, sourceTexture: up, guidanceTexture: rgb, weightsTexture: nil, destinationCoefficientsTexture: coeffs)
+        filter.encodeReconstruction(to: cmd, guidanceTexture: rgb, coefficientsTexture: coeffs, destinationTexture: guided)
+
+        var tp = TemporalEMAParams(
+            staticWeight: 0.25,
+            motionWeight: 0.92,
+            lowMotionThreshold: 0.015,
+            highMotionThreshold: 0.12,
+            reset: (enableEMA && previousAlpha != nil && previousRGB != nil) ? 0 : 1
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pTemporalEMA,
+            textures: [guided, previousAlpha ?? guided, rgb, previousRGB ?? rgb, ema],
+            bytes: &tp,
+            byteLength: MemoryLayout<TemporalEMAParams>.stride,
+            width: w,
+            height: h
+        )
+
+        var sp = SpillParams(strength: spillStrength, radius: 5, lowThreshold: 0.05, highThreshold: 0.95)
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pSpillDecontam,
+            textures: [rgb, ema, fgOut],
+            bytes: &sp,
+            byteLength: MemoryLayout<SpillParams>.stride,
+            width: w,
+            height: h
+        )
+
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return (ema, fgOut)
+    }
+
+    /// Run normalized separable foreground-masked Gaussian blur directly.
+    public func runForegroundMaskedBlur(
+        source: MTLTexture,
+        alpha: MTLTexture,
+        radius: Int = 14,
+        sigma: Float = 6.0
+    ) throws -> MTLTexture {
+        let w = source.width
+        let h = source.height
+        let tempH = try makeSharedTexture(width: w, height: h, format: .rgba32Float, usage: [.shaderRead, .shaderWrite])
+        let out = try makeSharedTexture(width: w, height: h, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        var bp = BlurParams(radius: Int32(radius), sigma: sigma)
+        encode2D(commandBuffer: cmd, pipeline: pMaskedBlurH, textures: [source, alpha, tempH], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: w, height: h)
+        encode2D(commandBuffer: cmd, pipeline: pMaskedBlurV, textures: [tempH, out], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: w, height: h)
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return out
+    }
+
+    // MARK: - Private Pipeline Encoding
+
+    private func encodeAlphaRefinement(
+        commandBuffer: MTLCommandBuffer,
+        rawAlpha: MTLTexture,
+        guidanceRGB: MTLTexture,
+        upsampled: MTLTexture,
+        guided: MTLTexture,
+        emaOut: MTLTexture,
+        prevAlpha: MTLTexture,
+        prevRGB: MTLTexture,
+        config: VideoPipelineConfig
+    ) -> MTLTexture {
+        let w = guidanceRGB.width
+        let h = guidanceRGB.height
+
+        encode2D(
+            commandBuffer: commandBuffer,
+            pipeline: pBilinearResize,
+            textures: [rawAlpha, upsampled],
+            bytes: nil,
+            byteLength: 0,
+            width: w,
+            height: h
+        )
+
+        let postGuided: MTLTexture
+        if config.guidedFilterEnabled, let coeffs = guidedCoeffsTex {
+            let filter = makeGuidedFilter(diameter: config.guidedKernelDiameter, epsilon: config.guidedEpsilon)
+            filter.encodeRegression(
+                to: commandBuffer,
+                sourceTexture: upsampled,
+                guidanceTexture: guidanceRGB,
+                weightsTexture: nil,
+                destinationCoefficientsTexture: coeffs
+            )
+            filter.encodeReconstruction(
+                to: commandBuffer,
+                guidanceTexture: guidanceRGB,
+                coefficientsTexture: coeffs,
+                destinationTexture: guided
+            )
+            postGuided = guided
+        } else {
+            postGuided = upsampled
+        }
+
+        var tp = TemporalEMAParams(
+            staticWeight: 0.25,
+            motionWeight: 0.92,
+            lowMotionThreshold: 0.015,
+            highMotionThreshold: 0.12,
+            reset: (config.temporalEMAEnabled && hasHistory) ? 0 : 1
+        )
+        encode2D(
+            commandBuffer: commandBuffer,
+            pipeline: pTemporalEMA,
+            textures: [postGuided, prevAlpha, guidanceRGB, prevRGB, emaOut],
+            bytes: &tp,
+            byteLength: MemoryLayout<TemporalEMAParams>.stride,
+            width: w,
+            height: h
+        )
+        return emaOut
+    }
+
+    private func encodeSpillAndComposite(
+        commandBuffer: MTLCommandBuffer,
+        fgSource: MTLTexture,
+        alpha: MTLTexture,
+        decontamOut: MTLTexture,
+        backdropOut: MTLTexture,
+        compOut: MTLTexture,
+        customBackdrop: MTLTexture?,
+        depthTex: MTLTexture?,
+        config: VideoPipelineConfig,
+        width: Int,
+        height: Int
+    ) {
+        var sp = SpillParams(
+            strength: config.spillRemovalEnabled ? config.spillStrength : 0.0,
+            radius: 5,
+            lowThreshold: 0.05,
+            highThreshold: 0.95
+        )
+        encode2D(
+            commandBuffer: commandBuffer,
+            pipeline: pSpillDecontam,
+            textures: [fgSource, alpha, decontamOut],
+            bytes: &sp,
+            byteLength: MemoryLayout<SpillParams>.stride,
+            width: width,
+            height: height
+        )
+
+        let intensity = max(0, min(1, config.blurIntensity))
+        switch config.backgroundStyle {
+        case .none:
+            break
+        case .gaussianBlur:
+            let radius = max(1, Int32(round(intensity * 24.0)))
+            let sigma = max(1.0, Float(radius) * 0.45)
+            var bp = BlurParams(radius: radius, sigma: sigma)
+            encode2D(commandBuffer: commandBuffer, pipeline: pMaskedBlurH, textures: [fgSource, alpha, blurHTex!], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: width, height: height)
+            encode2D(commandBuffer: commandBuffer, pipeline: pMaskedBlurV, textures: [blurHTex!, backdropOut], bytes: &bp, byteLength: MemoryLayout<BlurParams>.stride, width: width, height: height)
+        case .depthBokeh:
+            var kp = BokehParams(
+                maxRadius: max(2.0, intensity * 26.0),
+                focusDepth: 0.72,
+                focalRange: 0.14,
+                specularBoost: 0.65,
+                sampleCount: 36,
+                hasDepth: depthTex != nil ? 1.0 : 0.0
+            )
+            encode2D(
+                commandBuffer: commandBuffer,
+                pipeline: pDepthBokeh,
+                textures: [fgSource, alpha, depthTex ?? dummySingleTex, backdropOut],
+                bytes: &kp,
+                byteLength: MemoryLayout<BokehParams>.stride,
+                width: width,
+                height: height
+            )
+        case .customImage, .customVideo:
+            encode2D(
+                commandBuffer: commandBuffer,
+                pipeline: pBilinearResize,
+                textures: [customBackdrop ?? dummyRGBATex, backdropOut],
+                bytes: nil,
+                byteLength: 0,
+                width: width,
+                height: height
+            )
+        }
+
+        var cp = CompositeParams(rimLightStrength: config.rimLightStrength, hasBackdrop: 1)
+        encode2D(
+            commandBuffer: commandBuffer,
+            pipeline: pComposite,
+            textures: [decontamOut, backdropOut, alpha, compOut],
+            bytes: &cp,
+            byteLength: MemoryLayout<CompositeParams>.stride,
+            width: width,
+            height: height
+        )
+    }
+
+    private func encodeColorConversion(
+        pixelBuffer: CVPixelBuffer,
+        dst: MTLTexture,
+        commandBuffer: MTLCommandBuffer,
+        retained: inout [CVMetalTexture]
+    ) throws {
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let fmt = CVPixelBufferGetPixelFormatType(pixelBuffer)
+
+        switch fmt {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+            guard let cache = textureCache else {
+                throw VideoEngineError.textureCreationFailed("CVMetalTextureCache unavailable")
+            }
+            var yCV: CVMetalTexture?
+            var uvCV: CVMetalTexture?
+            let sY = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .r8Unorm, w, h, 0, &yCV)
+            let sUV = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .rg8Unorm, w / 2, h / 2, 1, &uvCV)
+            guard sY == kCVReturnSuccess, sUV == kCVReturnSuccess,
+                  let yRef = yCV, let uvRef = uvCV,
+                  let yTex = CVMetalTextureGetTexture(yRef),
+                  let uvTex = CVMetalTextureGetTexture(uvRef) else {
+                throw VideoEngineError.textureCreationFailed("Failed to wrap 420v planes as Metal textures")
+            }
+            retained.append(yRef)
+            retained.append(uvRef)
+            encode2D(commandBuffer: commandBuffer, pipeline: pYCbCr420ToRGBA, textures: [yTex, uvTex, dst], bytes: nil, byteLength: 0, width: w, height: h)
+
+        case kCVPixelFormatType_422YpCbCr8:
+            let packedW = max(1, w / 2)
+            let packedTex: MTLTexture
+            if let cache = textureCache {
+                var uyvyCV: CVMetalTexture?
+                let s = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .rgba8Unorm, packedW, h, 0, &uyvyCV)
+                if s == kCVReturnSuccess, let ref = uyvyCV, let t = CVMetalTextureGetTexture(ref) {
+                    retained.append(ref)
+                    packedTex = t
+                } else {
+                    packedTex = try uploadPacked2vuyFallback(pixelBuffer, width: packedW, height: h)
+                }
+            } else {
+                packedTex = try uploadPacked2vuyFallback(pixelBuffer, width: packedW, height: h)
+            }
+            encode2D(commandBuffer: commandBuffer, pipeline: pYCbCr422ToRGBA, textures: [packedTex, dst], bytes: nil, byteLength: 0, width: w, height: h)
+
+        case kCVPixelFormatType_32BGRA:
+            guard let cache = textureCache else {
+                throw VideoEngineError.textureCreationFailed("CVMetalTextureCache unavailable")
+            }
+            var bgraCV: CVMetalTexture?
+            let s = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pixelBuffer, nil, .bgra8Unorm, w, h, 0, &bgraCV)
+            guard s == kCVReturnSuccess, let ref = bgraCV, let bgraTex = CVMetalTextureGetTexture(ref) else {
+                throw VideoEngineError.textureCreationFailed("Failed to wrap BGRA CVPixelBuffer (\(s))")
+            }
+            retained.append(ref)
+            encode2D(commandBuffer: commandBuffer, pipeline: pBGRAPassthrough, textures: [bgraTex, dst], bytes: nil, byteLength: 0, width: w, height: h)
+
+        default:
+            throw VideoEngineError.unsupportedPixelFormat(fmt)
+        }
+    }
+
+    private func uploadPacked2vuyFallback(_ pb: CVPixelBuffer, width packedW: Int, height h: Int) throws -> MTLTexture {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else {
+            throw VideoEngineError.textureCreationFailed("2vuy base address nil")
+        }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let tex = try makeSharedTexture(width: packedW, height: h, format: .rgba8Unorm, usage: [.shaderRead])
+        tex.replace(region: MTLRegionMake2D(0, 0, packedW, h), mipmapLevel: 0, withBytes: base, bytesPerRow: bpr)
+        return tex
+    }
+
+    private func encode2D(
+        commandBuffer: MTLCommandBuffer,
+        pipeline: MTLComputePipelineState,
+        textures: [MTLTexture],
+        bytes: UnsafeRawPointer?,
+        byteLength: Int,
+        width: Int,
+        height: Int
+    ) {
+        guard let enc = commandBuffer.makeComputeCommandEncoder() else { return }
+        enc.setComputePipelineState(pipeline)
+        for (idx, tex) in textures.enumerated() {
+            enc.setTexture(tex, index: idx)
+        }
+        if let bytes = bytes, byteLength > 0 {
+            enc.setBytes(bytes, length: byteLength, index: 0)
+        }
+        let tw = min(16, max(1, pipeline.threadExecutionWidth))
+        let th = min(16, max(1, pipeline.maxTotalThreadsPerThreadgroup / tw))
+        let groupSize = MTLSize(width: tw, height: th, depth: 1)
+        let gridSize = MTLSize(width: width, height: height, depth: 1)
+        enc.dispatchThreads(gridSize, threadsPerThreadgroup: groupSize)
+        enc.endEncoding()
+    }
+
+    // MARK: - Resource Caches
+
+    private func updateBackend(
+        existing: MattingBackend?,
+        currentChoice: inout MattingEngineChoice,
+        target: MattingEngineChoice
+    ) -> MattingBackend? {
+        if currentChoice == target { return existing }
+        currentChoice = target
+        hasHistory = false
+        switch target {
+        case .off:
+            return nil
+        case .rvm960x540:
+            return CoreMLRVMBackend(variant: .rvm960x540)
+        case .rvm512x288:
+            return CoreMLRVMBackend(variant: .rvm512x288)
+        case .visionBalanced:
+            return VisionPersonMattingBackend(qualityLevel: .balanced)
+        case .visionFast:
+            return VisionPersonMattingBackend(qualityLevel: .fast)
+        case .visionForegroundInstance:
+            return VisionForegroundInstanceBackend()
+        }
+    }
+
+    private func secondaryBackendReady() -> Bool {
+        secondaryBackend?.isAvailable ?? false
+    }
+
+    private func makeGuidedFilter(diameter: Int, epsilon: Float) -> MPSImageGuidedFilter {
+        let oddDiameter = max(3, diameter | 1)
+        if let gf = guidedFilter, guidedDiameter == oddDiameter {
+            gf.epsilon = epsilon
+            return gf
+        }
+        let gf = MPSImageGuidedFilter(device: device, kernelDiameter: oddDiameter)
+        gf.epsilon = epsilon
+        gf.reconstructScale = 1.0
+        gf.reconstructOffset = 0.0
+        guidedFilter = gf
+        guidedDiameter = oddDiameter
+        return gf
+    }
+
+    private func resolveLUT(choice: CubeLUTChoice) throws -> LoadedCubeLUT? {
+        if cachedLUTChoice == choice { return cachedLUT }
+        let loaded = try CubeLUTLoader.load(choice: choice, device: device)
+        cachedLUTChoice = choice
+        cachedLUT = loaded
+        return loaded
+    }
+
+    private func makeFallback3DLUT() -> MTLTexture {
+        if let lut = cachedLUT { return lut.texture }
+        let desc = MTLTextureDescriptor()
+        desc.textureType = .type3D
+        desc.pixelFormat = .rgba16Float
+        desc.width = 2; desc.height = 2; desc.depth = 2
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let tex = device.makeTexture(descriptor: desc)!
+        var id: [UInt16] = []
+        let one = Float16(1.0).bitPattern
+        let zero = Float16(0.0).bitPattern
+        for b in 0...1 {
+            for g in 0...1 {
+                for r in 0...1 {
+                    id.append(r == 1 ? one : zero)
+                    id.append(g == 1 ? one : zero)
+                    id.append(b == 1 ? one : zero)
+                    id.append(one)
+                }
+            }
+        }
+        id.withUnsafeBytes { buf in
+            tex.replace(region: MTLRegionMake3D(0, 0, 0, 2, 2, 2), mipmapLevel: 0, slice: 0, withBytes: buf.baseAddress!, bytesPerRow: 16, bytesPerImage: 32)
+        }
+        return tex
+    }
+
+    private func resolveCustomBackdrop(style: BackgroundStyle) throws -> MTLTexture? {
+        switch style {
+        case .customImage(let url):
+            if cachedBackdropURL == url, let existing = cachedBackdropTexture {
+                return existing
+            }
+            cachedBackdropVideoReader = nil
+            let tex = try loadImageTexture(url: url)
+            cachedBackdropURL = url
+            cachedBackdropTexture = tex
+            return tex
+        case .customVideo(let url):
+            if cachedBackdropURL != url || cachedBackdropVideoReader == nil {
+                cachedBackdropVideoReader = try VideoFileFrameReader(url: url)
+                cachedBackdropURL = url
+            }
+            guard let reader = cachedBackdropVideoReader else { return nil }
+            var frame = reader.nextFrame()
+            if frame == nil {
+                try reader.reset()
+                frame = reader.nextFrame()
+            }
+            guard let (pb, _) = frame else { return cachedBackdropTexture }
+            let tex = try convertToRGBATexture(pb)
+            cachedBackdropTexture = tex
+            return tex
+        case .none, .gaussianBlur, .depthBokeh:
+            return nil
+        }
+    }
+
+    private func loadImageTexture(url: URL) throws -> MTLTexture {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw VideoEngineError.textureCreationFailed("Failed to load backdrop image \(url.path)")
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw VideoEngineError.textureCreationFailed("CGContext failed for backdrop image")
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let tex = try makeSharedTexture(width: w, height: h, format: .rgba8Unorm, usage: [.shaderRead])
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rgba, bytesPerRow: w * 4)
+        return tex
+    }
+
+    #if canImport(MetalFX)
+    private func ensureSpatialScaler(inW: Int, inH: Int, outW: Int, outH: Int) -> MTLFXSpatialScaler? {
+        if let ex = spatialScaler, scalerDims == (inW, inH, outW, outH) {
+            return ex
+        }
+        let desc = MTLFXSpatialScalerDescriptor()
+        desc.inputWidth = inW
+        desc.inputHeight = inH
+        desc.outputWidth = outW
+        desc.outputHeight = outH
+        desc.colorTextureFormat = .rgba16Float
+        desc.outputTextureFormat = .rgba16Float
+        desc.colorProcessingMode = .perceptual
+        guard let scaler = desc.makeSpatialScaler(device: device) else {
+            return nil
+        }
+        spatialScaler = scaler
+        scalerDims = (inW, inH, outW, outH)
+        return scaler
+    }
+    #endif
+
+    private func ensureTex(
+        _ existing: MTLTexture?,
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage
+    ) throws -> MTLTexture {
+        if let ex = existing, ex.width == width, ex.height == height, ex.pixelFormat == format {
+            return ex
+        }
+        return try makeSharedTexture(width: width, height: height, format: format, usage: usage)
+    }
+
+    private func makeSharedTexture(
+        width: Int,
+        height: Int,
+        format: MTLPixelFormat,
+        usage: MTLTextureUsage
+    ) throws -> MTLTexture {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
+        desc.usage = usage
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw VideoEngineError.textureCreationFailed("\(width)x\(height) fmt=\(format.rawValue)")
+        }
+        return tex
+    }
+
+    private func dequeueOutputPixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer? {
+        if outputPool == nil || outputPoolDims != (width, height) {
+            var pool: CVPixelBufferPool?
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool)
+            guard status == kCVReturnSuccess else {
+                throw VideoEngineError.textureCreationFailed("CVPixelBufferPoolCreate failed (\(status))")
+            }
+            outputPool = pool
+            outputPoolDims = (width, height)
+        }
+        guard let pool = outputPool else { return nil }
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
+        guard status == kCVReturnSuccess else { return nil }
+        return pb
+    }
+
+    private static func makePipeline(device: MTLDevice, library: MTLLibrary, name: String) throws -> MTLComputePipelineState {
+        guard let fn = library.makeFunction(name: name) else {
+            throw VideoEngineError.pipelineCreationFailed("Missing Metal kernel '\(name)'")
+        }
+        return try device.makeComputePipelineState(function: fn)
+    }
+
+    /// Load `MetalVideoShaders.metal` from `Bundle.module`, `Bundle.main.resourceURL`, or source-relative fallback.
+    public static func loadMetalShaderSource() throws -> String {
+        var candidates: [URL] = []
+
+        if let u = Bundle.module.url(forResource: "MetalVideoShaders", withExtension: "metal", subdirectory: "Shaders") {
+            candidates.append(u)
+        }
+        if let u = Bundle.module.url(forResource: "MetalVideoShaders", withExtension: "metal") {
+            candidates.append(u)
+        }
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("Shaders/MetalVideoShaders.metal"))
+            candidates.append(res.appendingPathComponent("MetalVideoShaders.metal"))
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/Shaders/MetalVideoShaders.metal"))
+
+        let srcRelative = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Shaders/MetalVideoShaders.metal")
+        candidates.append(srcRelative)
+
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            return try String(contentsOf: url, encoding: .utf8)
+        }
+        throw VideoEngineError.shaderSourceNotFound("Searched \(candidates.map(\.path))")
+    }
+}

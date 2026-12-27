@@ -1,0 +1,485 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import Metal
+import XCTest
+@testable import Open360LinkVideoEngine
+
+final class VideoEngineTests: XCTestCase {
+    private func makePipeline() throws -> MetalVideoPipeline {
+        try MetalVideoPipeline()
+    }
+
+    // MARK: - 1. Shader compilation & BT.709 color conversion
+
+    func testMetalShadersCompileAndBT709ConversionsMatchReference() throws {
+        let pipeline = try makePipeline()
+        let width = 64
+        let height = 64
+
+        // Reference RGB patches (left: neutral gray, top-right: red, bottom-right: blue)
+        // Video-range BT.709 YCbCr for pure white (1,1,1): Y=235, Cb=128, Cr=128
+        // For pure black (0,0,0): Y=16, Cb=128, Cr=128
+        // For saturated red (1,0,0): Y=63, Cb=102, Cr=240
+        // For saturated blue (0,0,1): Y=32, Cb=240, Cr=118
+        let samples: [(y: UInt8, cb: UInt8, cr: UInt8, expected: SIMD3<Float>)] = [
+            (235, 128, 128, SIMD3<Float>(1, 1, 1)),
+            (16, 128, 128, SIMD3<Float>(0, 0, 0)),
+            (63, 102, 240, SIMD3<Float>(1, 0, 0)),
+            (32, 240, 118, SIMD3<Float>(0, 0, 1)),
+        ]
+
+        // Test 420v bi-planar BT.709
+        var pb420: CVPixelBuffer?
+        let status420 = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+            &pb420
+        )
+        XCTAssertEqual(status420, kCVReturnSuccess)
+        let buf420 = try XCTUnwrap(pb420)
+        CVPixelBufferLockBaseAddress(buf420, [])
+        let yPtr = CVPixelBufferGetBaseAddressOfPlane(buf420, 0)!.assumingMemoryBound(to: UInt8.self)
+        let yBPR = CVPixelBufferGetBytesPerRowOfPlane(buf420, 0)
+        let uvPtr = CVPixelBufferGetBaseAddressOfPlane(buf420, 1)!.assumingMemoryBound(to: UInt8.self)
+        let uvBPR = CVPixelBufferGetBytesPerRowOfPlane(buf420, 1)
+        for y in 0..<height {
+            for x in 0..<width {
+                let q = (y < height / 2 ? 0 : 2) + (x < width / 2 ? 0 : 1)
+                yPtr[y * yBPR + x] = samples[q].y
+                if y % 2 == 0 && x % 2 == 0 {
+                    uvPtr[(y / 2) * uvBPR + x] = samples[q].cb
+                    uvPtr[(y / 2) * uvBPR + x + 1] = samples[q].cr
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buf420, [])
+
+        let tex420 = try pipeline.convertToRGBATexture(buf420)
+        let rgb420 = QualityMetrics.extractRGB(from: tex420)
+        let samplePoints = [(16, 16), (48, 16), (16, 48), (48, 48)]
+        for (idx, pt) in samplePoints.enumerated() {
+            let p = (pt.1 * width + pt.0) * 3
+            let exp = samples[idx].expected
+            XCTAssertEqual(rgb420[p], exp.x, accuracy: 0.03, "420v R mismatch quad \(idx)")
+            XCTAssertEqual(rgb420[p + 1], exp.y, accuracy: 0.03, "420v G mismatch quad \(idx)")
+            XCTAssertEqual(rgb420[p + 2], exp.z, accuracy: 0.03, "420v B mismatch quad \(idx)")
+        }
+
+        // Test 2vuy packed UYVY BT.709
+        var pb2vuy: CVPixelBuffer?
+        let status2vuy = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_422YpCbCr8,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+            &pb2vuy
+        )
+        XCTAssertEqual(status2vuy, kCVReturnSuccess)
+        let buf2vuy = try XCTUnwrap(pb2vuy)
+        CVPixelBufferLockBaseAddress(buf2vuy, [])
+        let uyvyPtr = CVPixelBufferGetBaseAddress(buf2vuy)!.assumingMemoryBound(to: UInt8.self)
+        let uyvyBPR = CVPixelBufferGetBytesPerRow(buf2vuy)
+        for y in 0..<height {
+            let row = uyvyPtr.advanced(by: y * uyvyBPR)
+            for pair in 0..<(width / 2) {
+                let x = pair * 2
+                let q = (y < height / 2 ? 0 : 2) + (x < width / 2 ? 0 : 1)
+                row[pair * 4] = samples[q].cb
+                row[pair * 4 + 1] = samples[q].y
+                row[pair * 4 + 2] = samples[q].cr
+                row[pair * 4 + 3] = samples[q].y
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buf2vuy, [])
+
+        let tex2vuy = try pipeline.convertToRGBATexture(buf2vuy)
+        let rgb2vuy = QualityMetrics.extractRGB(from: tex2vuy)
+        for (idx, pt) in samplePoints.enumerated() {
+            let p = (pt.1 * width + pt.0) * 3
+            let exp = samples[idx].expected
+            XCTAssertEqual(rgb2vuy[p], exp.x, accuracy: 0.03, "2vuy R mismatch quad \(idx)")
+            XCTAssertEqual(rgb2vuy[p + 1], exp.y, accuracy: 0.03, "2vuy G mismatch quad \(idx)")
+            XCTAssertEqual(rgb2vuy[p + 2], exp.z, accuracy: 0.03, "2vuy B mismatch quad \(idx)")
+        }
+    }
+
+    // MARK: - 2. Guided filter + Temporal EMA + Spill decontamination
+
+    func testEdgeRefinementAndSpillDecontaminationReduceHaloAndFlicker() throws {
+        let pipeline = try makePipeline()
+        let w = 96
+        let h = 96
+        let trueFG = SIMD3<Float>(0.22, 0.14, 0.10) // dark warm brown hair
+        let roomSpill = SIMD3<Float>(0.10, 0.90, 0.20) // bright green spill background
+        let newBG = SIMD3<Float>(0.15, 0.20, 0.30)
+
+        var rgbBytes = [UInt16](repeating: 0, count: w * h * 4)
+        var alpha1 = [UInt16](repeating: 0, count: w * h)
+        var alpha2 = [UInt16](repeating: 0, count: w * h)
+        var alphaMask = [Float](repeating: 0, count: w * h)
+        var expFG = [Float](repeating: 0, count: w * h * 3)
+        var expBG = [Float](repeating: 0, count: w * h * 3)
+        var naiveComp = [Float](repeating: 0, count: w * h * 3)
+        let oneF16 = Float16(1.0).bitPattern
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let dist = hypot(Float(x - w / 2), Float(y - h / 2))
+                // Soft transition zone radius 22..30
+                let a = max(0, min(1, (30.0 - dist) / 8.0))
+                alphaMask[i] = a
+
+                // Simulate spilled foreground fringe (observed = alpha * fg + (1 - alpha) * roomSpill)
+                let obs = trueFG * a + roomSpill * (1.0 - a)
+                rgbBytes[i * 4] = Float16(obs.x).bitPattern
+                rgbBytes[i * 4 + 1] = Float16(obs.y).bitPattern
+                rgbBytes[i * 4 + 2] = Float16(obs.z).bitPattern
+                rgbBytes[i * 4 + 3] = oneF16
+
+                // Inject slight alpha flicker in frame 2 to validate EMA damping
+                let jitter: Float = ((x + y) % 2 == 0) ? 0.08 : -0.08
+                let a1 = (a > 0.05 && a < 0.95) ? max(0, min(1, a + jitter)) : a
+                let a2 = (a > 0.05 && a < 0.95) ? max(0, min(1, a - jitter)) : a
+                alpha1[i] = Float16(a1).bitPattern
+                alpha2[i] = Float16(a2).bitPattern
+
+                expFG[i * 3] = trueFG.x
+                expFG[i * 3 + 1] = trueFG.y
+                expFG[i * 3 + 2] = trueFG.z
+                expBG[i * 3] = newBG.x
+                expBG[i * 3 + 1] = newBG.y
+                expBG[i * 3 + 2] = newBG.z
+
+                // Naive composite uses un-decontaminated observed pixel
+                let nc = obs * a + newBG * (1.0 - a)
+                naiveComp[i * 3] = nc.x
+                naiveComp[i * 3 + 1] = nc.y
+                naiveComp[i * 3 + 2] = nc.z
+            }
+        }
+
+        let rgbDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        rgbDesc.usage = [.shaderRead, .shaderWrite]
+        rgbDesc.storageMode = .shared
+        let rgbTex = pipeline.device.makeTexture(descriptor: rgbDesc)!
+        rgbBytes.withUnsafeBytes { rgbTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 8) }
+
+        let aDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: w, height: h, mipmapped: false)
+        aDesc.usage = [.shaderRead, .shaderWrite]
+        aDesc.storageMode = .shared
+        let aTex1 = pipeline.device.makeTexture(descriptor: aDesc)!
+        let aTex2 = pipeline.device.makeTexture(descriptor: aDesc)!
+        alpha1.withUnsafeBytes { aTex1.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2) }
+        alpha2.withUnsafeBytes { aTex2.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2) }
+
+        let frame1 = try pipeline.refineEdgeAndDecontaminate(
+            rgb: rgbTex,
+            rawAlpha: aTex1,
+            guidedKernelDiameter: 7,
+            guidedEpsilon: 0.002,
+            enableEMA: false,
+            spillStrength: 1.0
+        )
+        let frame2 = try pipeline.refineEdgeAndDecontaminate(
+            rgb: rgbTex,
+            rawAlpha: aTex2,
+            previousAlpha: frame1.alpha,
+            previousRGB: rgbTex,
+            guidedKernelDiameter: 7,
+            guidedEpsilon: 0.002,
+            enableEMA: true,
+            spillStrength: 1.0
+        )
+
+        let decontamRGB = QualityMetrics.extractRGB(from: frame2.fg)
+        var refinedComp = [Float](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            let a = alphaMask[i]
+            refinedComp[i * 3] = decontamRGB[i * 3] * a + newBG.x * (1.0 - a)
+            refinedComp[i * 3 + 1] = decontamRGB[i * 3 + 1] * a + newBG.y * (1.0 - a)
+            refinedComp[i * 3 + 2] = decontamRGB[i * 3 + 2] * a + newBG.z * (1.0 - a)
+        }
+
+        let naiveHalo = QualityMetrics.foregroundHaloBleed(compositeRGB: naiveComp, expectedFGRGB: expFG, expectedBGRGB: expBG, alphaMask: alphaMask)
+        let refinedHalo = QualityMetrics.foregroundHaloBleed(compositeRGB: refinedComp, expectedFGRGB: expFG, expectedBGRGB: expBG, alphaMask: alphaMask)
+        XCTAssertLessThan(refinedHalo, naiveHalo * 0.5, "Spill decontamination + guided filter must cut fringe halo dramatically (naive=\(naiveHalo), refined=\(refinedHalo))")
+
+        // Verify EMA reduces flicker between alternating raw frames
+        let rawFlicker = QualityMetrics.alphaTemporalFlicker(
+            previousAlpha: QualityMetrics.extractSingleChannel(from: aTex1),
+            currentAlpha: QualityMetrics.extractSingleChannel(from: aTex2)
+        )
+        let emaFlicker = QualityMetrics.alphaTemporalFlicker(
+            previousAlpha: QualityMetrics.extractSingleChannel(from: frame1.alpha),
+            currentAlpha: QualityMetrics.extractSingleChannel(from: frame2.alpha)
+        )
+        XCTAssertLessThan(emaFlicker, rawFlicker * 0.5, "EMA must suppress static-frame flicker (raw=\(rawFlicker), ema=\(emaFlicker))")
+    }
+
+    // MARK: - 3. Foreground-masked blur produces zero subject color bleed
+
+    func testForegroundMaskedBlurHasZeroSubjectColorBleed() throws {
+        let pipeline = try makePipeline()
+        let w = 96
+        let h = 96
+        let fgColor = SIMD3<Float>(1.0, 0.0, 0.0) // vivid red subject
+        let bgColor = SIMD3<Float>(0.15, 0.35, 0.70) // uniform blue background
+
+        var rgba = [UInt16](repeating: 0, count: w * h * 4)
+        var alpha = [UInt16](repeating: 0, count: w * h)
+        var alphaMask = [Float](repeating: 0, count: w * h)
+        var cleanBG = [Float](repeating: 0, count: w * h * 3)
+        let oneF16 = Float16(1.0).bitPattern
+        let zeroF16 = Float16(0.0).bitPattern
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let inside = hypot(Float(x - w / 2), Float(y - h / 2)) < 22.0
+                let c = inside ? fgColor : bgColor
+                rgba[i * 4] = Float16(c.x).bitPattern
+                rgba[i * 4 + 1] = Float16(c.y).bitPattern
+                rgba[i * 4 + 2] = Float16(c.z).bitPattern
+                rgba[i * 4 + 3] = oneF16
+                alpha[i] = inside ? oneF16 : zeroF16
+                alphaMask[i] = inside ? 1.0 : 0.0
+                cleanBG[i * 3] = bgColor.x
+                cleanBG[i * 3 + 1] = bgColor.y
+                cleanBG[i * 3 + 2] = bgColor.z
+            }
+        }
+
+        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        srcDesc.usage = [.shaderRead]
+        srcDesc.storageMode = .shared
+        let srcTex = pipeline.device.makeTexture(descriptor: srcDesc)!
+        rgba.withUnsafeBytes { srcTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 8) }
+
+        let aDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: w, height: h, mipmapped: false)
+        aDesc.usage = [.shaderRead]
+        aDesc.storageMode = .shared
+        let aTex = pipeline.device.makeTexture(descriptor: aDesc)!
+        alpha.withUnsafeBytes { aTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2) }
+
+        let blurred = try pipeline.runForegroundMaskedBlur(source: srcTex, alpha: aTex, radius: 14, sigma: 6.0)
+        let blurredRGB = QualityMetrics.extractRGB(from: blurred)
+        let bleed = QualityMetrics.backgroundColorBleed(
+            blurredRGB: blurredRGB,
+            cleanBackgroundRGB: cleanBG,
+            alphaMask: alphaMask,
+            width: w,
+            height: h,
+            ringRadius: 10
+        )
+        XCTAssertLessThan(bleed, 0.002, "Foreground-masked blur must produce zero subject color bleed (got \(bleed))")
+    }
+
+    // MARK: - 4. Cube LUT parser & built-in LUT textures
+
+    func testCubeLUTParserAndBuiltInTextures() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let cubeText = """
+        # Test identity 2x2x2 LUT
+        TITLE "Tiny Identity"
+        LUT_3D_SIZE 2
+        DOMAIN_MIN 0.0 0.0 0.0
+        DOMAIN_MAX 1.0 1.0 1.0
+        0.0 0.0 0.0
+        1.0 0.0 0.0
+        0.0 1.0 0.0
+        1.0 1.0 0.0
+        0.0 0.0 1.0
+        1.0 0.0 1.0
+        0.0 1.0 1.0
+        1.0 1.0 1.0
+        """
+        let parsed = try CubeLUTLoader.parse(text: cubeText)
+        XCTAssertEqual(parsed.title, "Tiny Identity")
+        XCTAssertEqual(parsed.size, 2)
+        XCTAssertEqual(parsed.entries.count, 8)
+        let tex = try CubeLUTLoader.makeTexture(from: parsed, device: device)
+        XCTAssertEqual(tex.texture.textureType, .type3D)
+        XCTAssertEqual(tex.texture.width, 2)
+
+        for choice in [CubeLUTChoice.naturalClean, .warmStudio, .tealCinema] {
+            let loaded = try CubeLUTLoader.load(choice: choice, device: device)
+            XCTAssertNotNil(loaded)
+            XCTAssertEqual(loaded?.size, 33)
+            XCTAssertEqual(loaded?.texture.textureType, .type3D)
+        }
+        XCTAssertThrowsError(try CubeLUTLoader.parse(text: "LUT_3D_SIZE 2\n0 0 0\n"))
+    }
+
+    // MARK: - 5. VideoToolboxRecorder writes a valid non-empty MP4
+
+    func testVideoToolboxRecorderWritesValidMP4() async throws {
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("open360link_test_\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let gen = SyntheticFrameGenerator(width: 320, height: 180)
+        let recorder = VideoToolboxRecorder(outputURL: tmpURL, width: 320, height: 180, codec: .hevc, bitrate: 2_000_000, fps: 30.0)
+        try recorder.start(realTime: false)
+        for i in 0..<10 {
+            let pb = try gen.makeFrame(frameIndex: i)
+            let pts = CMTime(value: Int64(i), timescale: 30)
+            try recorder.append(pb, presentationTime: pts)
+        }
+        try await recorder.finish()
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: tmpURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        XCTAssertGreaterThan(fileSize, 1_000, "Encoded MP4 should be non-empty")
+
+        let reader = try VideoFileFrameReader(url: tmpURL)
+        XCTAssertEqual(Int(reader.naturalSize.width), 320)
+        XCTAssertEqual(Int(reader.naturalSize.height), 180)
+        var readCount = 0
+        while reader.nextFrame() != nil {
+            readCount += 1
+        }
+        XCTAssertGreaterThanOrEqual(readCount, 10)
+    }
+
+    // MARK: - 6. QualityMetrics sanity checks
+
+    func testQualityMetricsDistinguishCleanVsBlockyAndSharpVsBlur() {
+        let w = 64
+        let h = 64
+        var smooth = [Float](repeating: 0, count: w * h)
+        var blocky = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                smooth[y * w + x] = Float(x + y) / Float(w + h)
+                let bx = (x / 8) % 2
+                let by = (y / 8) % 2
+                blocky[y * w + x] = ((bx + by) % 2 == 0) ? 0.2 : 0.8
+            }
+        }
+        let cleanBlockiness = QualityMetrics.dct8x8Blockiness(luma: smooth, width: w, height: h)
+        let heavyBlockiness = QualityMetrics.dct8x8Blockiness(luma: blocky, width: w, height: h)
+        XCTAssertLessThan(cleanBlockiness, 1.3)
+        XCTAssertGreaterThan(heavyBlockiness, 5.0)
+
+        let sharp = QualityMetrics.laplacianSharpness(luma: blocky, width: w, height: h)
+        let flat = QualityMetrics.laplacianSharpness(luma: smooth, width: w, height: h)
+        XCTAssertGreaterThan(sharp, flat)
+
+        let noise = QualityMetrics.temporalNoise(previousLuma: smooth, currentLuma: blocky)
+        XCTAssertGreaterThan(noise, 0.2)
+    }
+
+    // MARK: - 7. End-to-end MetalVideoPipeline (Vision Fast + CoreML RVM & DepthAnythingV2)
+
+    func testEndToEndPipelineVisionFastAndSink() throws {
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+
+        final class RecordingSink: VideoFrameSink, @unchecked Sendable {
+            var count = 0
+            func submitFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+                count += 1
+            }
+        }
+        let sink = RecordingSink()
+        let config = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .visionFast,
+            secondaryMattingEngine: .off,
+            backgroundStyle: .gaussianBlur,
+            blurIntensity: 0.6,
+            guidedFilterEnabled: true,
+            temporalEMAEnabled: true,
+            spillRemovalEnabled: true,
+            lowLightDenoiseEnabled: true,
+            skinRetouchEnabled: true,
+            sharpenAmount: 0.25,
+            lutChoice: .naturalClean,
+            comparisonMode: .processed
+        )
+
+        var lastOut: ProcessedFrameOutput?
+        for i in 0..<3 {
+            let pb = try gen.makeFrame(frameIndex: i)
+            let out = try pipeline.processPixelBuffer(pb, config: config, presentationTime: CMTime(value: Int64(i), timescale: 30), sink: sink)
+            XCTAssertNotNil(out.pixelBuffer)
+            XCTAssertNotNil(out.alphaTextureA)
+            XCTAssertEqual(out.telemetry.width, 640)
+            XCTAssertEqual(out.telemetry.height, 360)
+            lastOut = out
+        }
+        XCTAssertEqual(sink.count, 3)
+
+        // Verify PNG snapshot helper works
+        if let outPB = lastOut?.pixelBuffer {
+            let pngURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("open360link_snap_\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: pngURL) }
+            try SnapshotExporter.savePNG(pixelBuffer: outPB, to: pngURL)
+            let data = try Data(contentsOf: pngURL)
+            XCTAssertGreaterThan(data.count, 500)
+        }
+    }
+
+    func testCompiledCoreMLModelsLoadAndRunEndToEnd() throws {
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let frame0 = try gen.makeFrame(frameIndex: 0)
+        let frame1 = try gen.makeFrame(frameIndex: 1)
+
+        guard let dev = MTLCreateSystemDefaultDevice(), let queue = dev.makeCommandQueue() else {
+            XCTFail("Metal unavailable")
+            return
+        }
+
+        // Verify both RVM models if present on disk
+        for variant in [MattingEngineChoice.rvm960x540, .rvm512x288] {
+            let backend = CoreMLRVMBackend(variant: variant)
+            guard backend.isAvailable else {
+                throw XCTSkip("\(variant.shortName) model not found in ModelLocator paths")
+            }
+            let r0 = try backend.computeAlpha(sourcePixelBuffer: frame0, commandQueue: queue, device: dev)
+            let r1 = try backend.computeAlpha(sourcePixelBuffer: frame1, commandQueue: queue, device: dev)
+            XCTAssertGreaterThan(r0.texture.width, 0)
+            XCTAssertGreaterThan(r1.texture.height, 0)
+            let expectedW = variant == .rvm960x540 ? 960 : 512
+            let expectedH = variant == .rvm960x540 ? 540 : 288
+            XCTAssertEqual(r0.texture.width, expectedW)
+            XCTAssertEqual(r0.texture.height, expectedH)
+        }
+
+        // Verify DepthAnythingV2 model if present on disk
+        let depthBackend = CoreMLDepthBackend()
+        if depthBackend.isAvailable {
+            let d = try depthBackend.estimateDepth(sourcePixelBuffer: frame0, device: dev, updateInterval: 1)
+            let dTex = try XCTUnwrap(d.texture)
+            XCTAssertEqual(dTex.width, 392)
+            XCTAssertEqual(dTex.height, 224)
+            let vals = QualityMetrics.extractSingleChannel(from: dTex)
+            XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= -0.01 && $0 <= 1.01 })
+        }
+
+        // Verify full pipeline dual-model A/B with depthBokeh when models are present
+        if MattingEngineChoice.rvm512x288.isAvailable {
+            let cfg = VideoPipelineConfig(
+                captureProfile: .smooth1080p60,
+                primaryMattingEngine: .rvm512x288,
+                secondaryMattingEngine: .visionFast,
+                backgroundStyle: .depthBokeh,
+                blurIntensity: 0.7,
+                comparisonMode: .dualModelAB,
+                splitPosition: 0.5
+            )
+            let out = try pipeline.processPixelBuffer(frame0, config: cfg, presentationTime: .zero)
+            XCTAssertNotNil(out.alphaTextureA)
+            XCTAssertNotNil(out.alphaTextureB)
+            XCTAssertNotNil(out.pixelBuffer)
+        }
+    }
+}

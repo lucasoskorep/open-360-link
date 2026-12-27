@@ -1,0 +1,767 @@
+#include <metal_stdlib>
+using namespace metal;
+
+constant sampler linearClampSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+constant sampler linearClampPixelSampler(coord::pixel, address::clamp_to_edge, filter::linear);
+
+struct TemporalEMAParams {
+    float staticWeight;
+    float motionWeight;
+    float lowMotionThreshold;
+    float highMotionThreshold;
+    uint reset;
+};
+
+struct SpillParams {
+    float strength;
+    int radius;
+    float lowThreshold;
+    float highThreshold;
+};
+
+struct BlurParams {
+    int radius;
+    float sigma;
+};
+
+struct BokehParams {
+    float maxRadius;
+    float focusDepth;
+    float focalRange;
+    float specularBoost;
+    int sampleCount;
+    float hasDepth;
+};
+
+struct CompositeParams {
+    float rimLightStrength;
+    uint hasBackdrop;
+};
+
+struct DenoiseParams {
+    float strength;
+    float spatialSigma;
+    float rangeSigma;
+    float motionThreshold;
+    uint reset;
+};
+
+struct SkinSmoothParams {
+    float strength;
+    float spatialSigma;
+    float rangeSigma;
+    uint hasFaceMask;
+};
+
+struct SharpenParams {
+    float amount;
+    float clampLimit;
+};
+
+struct LUTParams {
+    float3 domainMin;
+    float3 domainMax;
+    float size;
+    float intensity;
+};
+
+struct ScaleParams {
+    uint srcWidth;
+    uint srcHeight;
+    uint dstWidth;
+    uint dstHeight;
+};
+
+struct ABComparisonParams {
+    int mode;       // 0=processed, 1=splitRawVsProcessed, 2=dualModelAB, 3=alphaMatte, 4=edgeFringeHeatmap
+    float splitX;   // normalized 0..1
+    float dividerWidthPx;
+};
+
+inline float bt709Luma(float3 rgb) {
+    return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+inline float3 videoRangeYCbCrBT709ToRGB(float yRaw, float cbRaw, float crRaw) {
+    float y = (yRaw - 16.0f / 255.0f) * (255.0f / 219.0f);
+    float cb = (cbRaw - 128.0f / 255.0f) * (255.0f / 224.0f);
+    float cr = (crRaw - 128.0f / 255.0f) * (255.0f / 224.0f);
+    float r = y + 1.5748f * cr;
+    float g = y - 0.187324f * cb - 0.468124f * cr;
+    float b = y + 1.8556f * cb;
+    return clamp(float3(r, g, b), 0.0f, 1.0f);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Color Conversion Kernels
+// ---------------------------------------------------------------------------
+
+// 420v: Bi-planar video-range BT.709 (Y plane r8Unorm, UV plane rg8Unorm) -> RGBA
+kernel void ycbcrBiPlanarBT709ToRGBA(
+    texture2d<float, access::read> yTex [[texture(0)]],
+    texture2d<float, access::sample> uvTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float y = yTex.read(gid).r;
+    float2 uvCoord = (float2(gid) + 0.5f) / float2(w, h);
+    float2 cbcr = uvTex.sample(linearClampSampler, uvCoord).rg;
+    float3 rgb = videoRangeYCbCrBT709ToRGB(y, cbcr.x, cbcr.y);
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
+// 2vuy: Packed UYVY (Cb, Y0, Cr, Y1) stored in rgba8Unorm of width (W/2) -> RGBA
+kernel void ycbcr422BT709ToRGBA(
+    texture2d<float, access::read> packedUYVY [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    uint pairX = min(gid.x >> 1, packedUYVY.get_width() - 1);
+    float4 uyvy = packedUYVY.read(uint2(pairX, gid.y));
+    float cb = uyvy.r;
+    float cr = uyvy.b;
+    float y = ((gid.x & 1u) == 0u) ? uyvy.g : uyvy.a;
+    float3 rgb = videoRangeYCbCrBT709ToRGB(y, cb, cr);
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
+// BGRA (already swizzled to RGBA by Metal when bound as bgra8Unorm) -> RGBA working texture
+kernel void bgraPassthroughToRGBA(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 c = srcTex.read(gid);
+    outTex.write(float4(c.rgb, 1.0f), gid);
+}
+
+// Bilinear resize helper (e.g. upsampling matting alpha to full frame or fitting backdrops)
+kernel void bilinearResizeRGBA(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    outTex.write(srcTex.sample(linearClampSampler, uv), gid);
+}
+
+// Copy RGBA -> BGRA pixel buffer texture
+kernel void rgbaToBGRAOutput(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float4 c = clamp(srcTex.read(gid), 0.0f, 1.0f);
+    outTex.write(float4(c.rgb, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Motion-Adaptive Temporal EMA (Alpha Matte Stabilization)
+// ---------------------------------------------------------------------------
+
+kernel void motionAdaptiveTemporalEMA(
+    texture2d<float, access::read> alphaCur [[texture(0)]],
+    texture2d<float, access::read> alphaPrev [[texture(1)]],
+    texture2d<float, access::read> rgbaCur [[texture(2)]],
+    texture2d<float, access::read> rgbaPrev [[texture(3)]],
+    texture2d<float, access::write> alphaOut [[texture(4)]],
+    constant TemporalEMAParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = alphaOut.get_width();
+    uint h = alphaOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float aCur = clamp(alphaCur.read(gid).r, 0.0f, 1.0f);
+    if (params.reset != 0u) {
+        alphaOut.write(float4(aCur, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
+
+    float aPrev = clamp(alphaPrev.read(gid).r, 0.0f, 1.0f);
+    float lumaCur = bt709Luma(rgbaCur.read(gid).rgb);
+    float lumaPrev = bt709Luma(rgbaPrev.read(gid).rgb);
+    float lumaDelta = abs(lumaCur - lumaPrev);
+
+    float t = smoothstep(params.lowMotionThreshold, params.highMotionThreshold, lumaDelta);
+    float wCur = mix(params.staticWeight, params.motionWeight, t);
+    float blended = clamp(mix(aPrev, aCur, wCur), 0.0f, 1.0f);
+    alphaOut.write(float4(blended, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Foreground Spill Decontamination
+// ---------------------------------------------------------------------------
+
+kernel void foregroundSpillDecontamination(
+    texture2d<float, access::read> fgTex [[texture(0)]],
+    texture2d<float, access::read> alphaTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant SpillParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 observed = fgTex.read(gid).rgb;
+    float alpha = clamp(alphaTex.read(gid).r, 0.0f, 1.0f);
+
+    if (params.strength <= 0.001f || alpha <= params.lowThreshold || alpha >= params.highThreshold) {
+        outTex.write(float4(observed, 1.0f), gid);
+        return;
+    }
+
+    int rad = clamp(params.radius, 1, 8);
+    float3 fgSum = float3(0.0f);
+    float fgWeight = 0.0f;
+    float3 bestFallback = observed;
+    float bestAlpha = alpha;
+    float3 bgSum = float3(0.0f);
+    float bgWeight = 0.0f;
+    float sigma2 = max(1.0f, float(rad * rad) * 0.5f);
+
+    for (int dy = -rad; dy <= rad; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -rad; dx <= rad; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            float dist2 = float(dx * dx + dy * dy);
+            if (dist2 > float(rad * rad)) continue;
+
+            float na = clamp(alphaTex.read(uint2(nx, ny)).r, 0.0f, 1.0f);
+            float3 nc = fgTex.read(uint2(nx, ny)).rgb;
+            float spatialW = exp(-dist2 / sigma2);
+
+            if (na > 0.95f) {
+                float wSample = spatialW * na;
+                fgSum += nc * wSample;
+                fgWeight += wSample;
+            } else if (na < 0.05f) {
+                float wBg = spatialW * (1.0f - na);
+                bgSum += nc * wBg;
+                bgWeight += wBg;
+            }
+
+            if (na > bestAlpha) {
+                bestAlpha = na;
+                bestFallback = nc;
+            }
+        }
+    }
+
+    float3 cleanFG = (fgWeight > 1e-4f) ? (fgSum / fgWeight) : bestFallback;
+
+    // If local background is also visible, unmix observed = alpha * FG + (1 - alpha) * BG
+    // and softly reconcile with confident inward foreground to prevent noise amplification.
+    if (bgWeight > 1e-4f && alpha > 0.12f) {
+        float3 localBG = bgSum / bgWeight;
+        float3 unmixed = clamp((observed - (1.0f - alpha) * localBG) / max(alpha, 0.15f), 0.0f, 1.0f);
+        float trustUnmix = smoothstep(0.25f, 0.78f, alpha) * 0.5f;
+        cleanFG = mix(cleanFG, unmixed, trustUnmix);
+    }
+
+    // Stronger decontamination in outer/mid fringe, tapering smoothly toward confident interior.
+    float fringeFactor = 1.0f - smoothstep(0.60f, params.highThreshold, alpha);
+    float blendAmount = clamp(params.strength * mix(0.35f, 1.0f, fringeFactor), 0.0f, 1.0f);
+    float3 result = mix(observed, cleanFG, blendAmount);
+    outTex.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Foreground-Masked Separable Gaussian Blur (Normalized Convolution)
+//    Stores weighted premultiplied sum in .rgb and accumulated bg weight in .a
+// ---------------------------------------------------------------------------
+
+kernel void foregroundMaskedBlurH(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::read> alphaTex [[texture(1)]],
+    texture2d<float, access::write> outWeighted [[texture(2)]],
+    constant BlurParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outWeighted.get_width();
+    uint h = outWeighted.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    int rad = clamp(params.radius, 0, 32);
+    float sigma = max(0.5f, params.sigma);
+    float invTwoSigma2 = 0.5f / (sigma * sigma);
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+
+    for (int dx = -rad; dx <= rad; ++dx) {
+        int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+        float g = exp(-float(dx * dx) * invTwoSigma2);
+        float bgMask = 1.0f - clamp(alphaTex.read(uint2(nx, gid.y)).r, 0.0f, 1.0f);
+        float wTap = g * bgMask;
+        sumRGB += srcTex.read(uint2(nx, gid.y)).rgb * wTap;
+        sumW += wTap;
+    }
+
+    outWeighted.write(float4(sumRGB, sumW), gid);
+}
+
+kernel void foregroundMaskedBlurV(
+    texture2d<float, access::read> weightedHTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant BlurParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    int rad = clamp(params.radius, 0, 32);
+    float sigma = max(0.5f, params.sigma);
+    float invTwoSigma2 = 0.5f / (sigma * sigma);
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+
+    for (int dy = -rad; dy <= rad; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        float g = exp(-float(dy * dy) * invTwoSigma2);
+        float4 hVal = weightedHTex.read(uint2(gid.x, ny));
+        sumRGB += hVal.rgb * g;
+        sumW += hVal.a * g;
+    }
+
+    float3 blurred = (sumW > 1e-5f) ? (sumRGB / sumW) : float3(0.0f);
+    outTex.write(float4(clamp(blurred, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Depth-Aware Optical Disc Bokeh
+// ---------------------------------------------------------------------------
+
+kernel void depthAwareOpticalBokeh(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::sample> alphaTex [[texture(1)]],
+    texture2d<float, access::sample> depthTex [[texture(2)]],
+    texture2d<float, access::write> outTex [[texture(3)]],
+    constant BokehParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 res = float2(w, h);
+    float2 uv = (float2(gid) + 0.5f) / res;
+
+    float depthBlurFactor = 1.0f;
+    if (params.hasDepth > 0.5f) {
+        float d = clamp(depthTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+        float defocus = max(0.0f, abs(d - params.focusDepth) - params.focalRange);
+        depthBlurFactor = clamp(defocus / max(0.25f, 1.0f - params.focalRange), 0.15f, 1.0f);
+    }
+
+    float discRadius = params.maxRadius * depthBlurFactor;
+    if (discRadius < 0.75f) {
+        outTex.write(float4(srcTex.sample(linearClampSampler, uv).rgb, 1.0f), gid);
+        return;
+    }
+
+    int count = clamp(params.sampleCount, 8, 64);
+    const float goldenAngle = 2.39996323f;
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+
+    for (int i = 0; i < count; ++i) {
+        float fi = (float(i) + 0.5f) / float(count);
+        float r = sqrt(fi) * discRadius;
+        float theta = float(i) * goldenAngle;
+        float2 offset = float2(cos(theta), sin(theta)) * r;
+        float2 sampleUV = clamp((float2(gid) + 0.5f + offset) / res, float2(0.0f), float2(1.0f));
+
+        float a = clamp(alphaTex.sample(linearClampSampler, sampleUV).r, 0.0f, 1.0f);
+        float bgMask = 1.0f - a;
+        if (bgMask <= 1e-4f) continue;
+
+        float3 c = srcTex.sample(linearClampSampler, sampleUV).rgb;
+        float l = bt709Luma(c);
+        // Subtle specular highlight preservation so lights bloom into soft discs
+        float specW = 1.0f + params.specularBoost * smoothstep(0.70f, 0.98f, l);
+        float wTap = bgMask * specW;
+
+        sumRGB += c * wTap;
+        sumW += wTap;
+    }
+
+    float3 bokehRGB;
+    if (sumW > 1e-5f) {
+        bokehRGB = sumRGB / sumW;
+    } else {
+        bokehRGB = srcTex.sample(linearClampSampler, uv).rgb;
+    }
+    outTex.write(float4(clamp(bokehRGB, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Backdrop Composite with Optional Ambient Edge Rim Light
+// ---------------------------------------------------------------------------
+
+kernel void compositeBackdrop(
+    texture2d<float, access::read> fgTex [[texture(0)]],
+    texture2d<float, access::read> bgTex [[texture(1)]],
+    texture2d<float, access::read> alphaTex [[texture(2)]],
+    texture2d<float, access::write> outTex [[texture(3)]],
+    constant CompositeParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 fg = fgTex.read(gid).rgb;
+    if (params.hasBackdrop == 0u) {
+        outTex.write(float4(fg, 1.0f), gid);
+        return;
+    }
+
+    float3 bg = bgTex.read(gid).rgb;
+    float alpha = clamp(alphaTex.read(gid).r, 0.0f, 1.0f);
+
+    if (params.rimLightStrength > 0.001f && alpha > 0.1f && alpha < 0.6f) {
+        float bell = sin(((alpha - 0.1f) / 0.5f) * M_PI_F);
+        float bgLum = bt709Luma(bg);
+        float3 rimTint = mix(float3(bgLum), bg, 0.65f) + float3(0.18f);
+        fg = clamp(fg + rimTint * (params.rimLightStrength * bell * 0.35f), 0.0f, 1.0f);
+    }
+
+    float3 comp = mix(bg, fg, alpha);
+    outTex.write(float4(clamp(comp, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 7. 0-Lookahead Low-Light Temporal + Bilateral Denoise
+// ---------------------------------------------------------------------------
+
+kernel void lowLightTemporalBilateralDenoise(
+    texture2d<float, access::read> curTex [[texture(0)]],
+    texture2d<float, access::read> prevTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant DenoiseParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 center = curTex.read(gid).rgb;
+    if (params.strength <= 0.001f) {
+        outTex.write(float4(center, 1.0f), gid);
+        return;
+    }
+
+    float spatialSigma = max(0.75f, params.spatialSigma);
+    float rangeSigma = max(0.02f, params.rangeSigma * mix(0.6f, 1.6f, params.strength));
+    float invSpatial = 0.5f / (spatialSigma * spatialSigma);
+    float invRange = 0.5f / (rangeSigma * rangeSigma);
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            float3 sampleRGB = curTex.read(uint2(nx, ny)).rgb;
+            float d2 = float(dx * dx + dy * dy);
+            float3 diff = sampleRGB - center;
+            float c2 = dot(diff, diff);
+            float wTap = exp(-d2 * invSpatial - c2 * invRange);
+            sumRGB += sampleRGB * wTap;
+            sumW += wTap;
+        }
+    }
+    float3 spatialDenoised = sumRGB / max(sumW, 1e-5f);
+    float3 result = mix(center, spatialDenoised, clamp(params.strength, 0.0f, 1.0f));
+
+    if (params.reset == 0u) {
+        float3 prev = prevTex.read(gid).rgb;
+        float motion = abs(bt709Luma(center) - bt709Luma(prev));
+        float tempTrust = (1.0f - smoothstep(params.motionThreshold * 0.4f, params.motionThreshold, motion))
+            * (0.65f * params.strength);
+        result = mix(result, prev, clamp(tempTrust, 0.0f, 0.72f));
+    }
+
+    outTex.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Face-Masked Bilateral Skin Smoothing (excludes eyes, brows, lips)
+// ---------------------------------------------------------------------------
+
+inline float skinToneWeight(float3 rgb) {
+    float cb = -0.168736f * rgb.r - 0.331264f * rgb.g + 0.5f * rgb.b + 0.5f;
+    float cr = 0.5f * rgb.r - 0.418688f * rgb.g - 0.081312f * rgb.b + 0.5f;
+    float cbDist = smoothstep(0.30f, 0.35f, cb) * (1.0f - smoothstep(0.47f, 0.52f, cb));
+    float crDist = smoothstep(0.51f, 0.55f, cr) * (1.0f - smoothstep(0.66f, 0.72f, cr));
+    return cbDist * crDist;
+}
+
+kernel void faceMaskedSkinSmooth(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::sample> faceMaskTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant SkinSmoothParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 center = srcTex.read(gid).rgb;
+    if (params.strength <= 0.001f || params.hasFaceMask == 0u) {
+        outTex.write(float4(center, 1.0f), gid);
+        return;
+    }
+
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float mask = clamp(faceMaskTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    if (mask <= 0.01f) {
+        outTex.write(float4(center, 1.0f), gid);
+        return;
+    }
+
+    float skinW = skinToneWeight(center);
+    float blend = clamp(mask * skinW * params.strength, 0.0f, 0.85f);
+    if (blend <= 0.005f) {
+        outTex.write(float4(center, 1.0f), gid);
+        return;
+    }
+
+    float invSpatial = 0.5f / max(0.5f, params.spatialSigma * params.spatialSigma);
+    float invRange = 0.5f / max(0.0004f, params.rangeSigma * params.rangeSigma);
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+    for (int dy = -3; dy <= 3; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -3; dx <= 3; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            float3 s = srcTex.read(uint2(nx, ny)).rgb;
+            float d2 = float(dx * dx + dy * dy);
+            float3 diff = s - center;
+            float c2 = dot(diff, diff);
+            float wTap = exp(-d2 * invSpatial - c2 * invRange);
+            sumRGB += s * wTap;
+            sumW += wTap;
+        }
+    }
+
+    float3 smooth = sumRGB / max(sumW, 1e-5f);
+    float3 result = mix(center, smooth, blend);
+    outTex.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Luminance Unsharp Mask
+// ---------------------------------------------------------------------------
+
+kernel void unsharpMaskLuminance(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant SharpenParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 center = srcTex.read(gid).rgb;
+    if (params.amount <= 0.001f) {
+        outTex.write(float4(center, 1.0f), gid);
+        return;
+    }
+
+    const float kw[3] = { 0.25f, 0.5f, 0.25f };
+    float blurLuma = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = clamp(int(gid.y) + dy, 0, int(h) - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = clamp(int(gid.x) + dx, 0, int(w) - 1);
+            float l = bt709Luma(srcTex.read(uint2(nx, ny)).rgb);
+            blurLuma += l * kw[dx + 1] * kw[dy + 1];
+        }
+    }
+
+    float curLuma = bt709Luma(center);
+    float detail = clamp(curLuma - blurLuma, -params.clampLimit, params.clampLimit);
+    float3 sharpened = clamp(center + float3(detail * params.amount), 0.0f, 1.0f);
+    outTex.write(float4(sharpened, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Trilinear 3D .cube LUT Application
+// ---------------------------------------------------------------------------
+
+kernel void apply3DLUT(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture3d<float, access::sample> lutTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant LUTParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float3 rgb = srcTex.read(gid).rgb;
+    if (params.intensity <= 0.001f || params.size < 2.0f) {
+        outTex.write(float4(rgb, 1.0f), gid);
+        return;
+    }
+
+    float3 span = max(params.domainMax - params.domainMin, float3(1e-5f));
+    float3 norm = clamp((rgb - params.domainMin) / span, 0.0f, 1.0f);
+    float scale = (params.size - 1.0f) / params.size;
+    float offset = 0.5f / params.size;
+    float3 uvw = norm * scale + offset;
+    float3 graded = lutTex.sample(linearClampSampler, uvw).rgb;
+    float3 result = mix(rgb, graded, clamp(params.intensity, 0.0f, 1.0f));
+    outTex.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Lanczos-3 Downscaler (for Studio 4K -> 1080p30 Supersampling)
+// ---------------------------------------------------------------------------
+
+inline float sinc(float x) {
+    if (abs(x) < 1e-5f) return 1.0f;
+    float px = M_PI_F * x;
+    return sin(px) / px;
+}
+
+inline float lanczos3(float x) {
+    float ax = abs(x);
+    if (ax >= 3.0f) return 0.0f;
+    return sinc(x) * sinc(x / 3.0f);
+}
+
+kernel void lanczosDownsample(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    constant ScaleParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.dstWidth || gid.y >= params.dstHeight) return;
+
+    float scaleX = float(params.srcWidth) / float(params.dstWidth);
+    float scaleY = float(params.srcHeight) / float(params.dstHeight);
+    float supportX = 3.0f * max(1.0f, scaleX);
+    float supportY = 3.0f * max(1.0f, scaleY);
+    float invScaleX = 1.0f / max(1.0f, scaleX);
+    float invScaleY = 1.0f / max(1.0f, scaleY);
+
+    float centerX = (float(gid.x) + 0.5f) * scaleX - 0.5f;
+    float centerY = (float(gid.y) + 0.5f) * scaleY - 0.5f;
+
+    int minX = max(0, int(floor(centerX - supportX)));
+    int maxX = min(int(params.srcWidth) - 1, int(ceil(centerX + supportX)));
+    int minY = max(0, int(floor(centerY - supportY)));
+    int maxY = min(int(params.srcHeight) - 1, int(ceil(centerY + supportY)));
+
+    float3 sumRGB = float3(0.0f);
+    float sumW = 0.0f;
+
+    for (int y = minY; y <= maxY; ++y) {
+        float wy = lanczos3((float(y) - centerY) * invScaleY);
+        if (abs(wy) < 1e-6f) continue;
+        for (int x = minX; x <= maxX; ++x) {
+            float wx = lanczos3((float(x) - centerX) * invScaleX);
+            float w = wx * wy;
+            if (abs(w) < 1e-6f) continue;
+            sumRGB += srcTex.read(uint2(x, y)).rgb * w;
+            sumW += w;
+        }
+    }
+
+    float3 rgb = (abs(sumW) > 1e-5f) ? (sumRGB / sumW) : float3(0.0f);
+    outTex.write(float4(clamp(rgb, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Preview A/B Comparison & Diagnostics Compositor
+// ---------------------------------------------------------------------------
+
+kernel void abComparisonComposite(
+    texture2d<float, access::read> rawTex [[texture(0)]],
+    texture2d<float, access::read> processedATex [[texture(1)]],
+    texture2d<float, access::read> processedBTex [[texture(2)]],
+    texture2d<float, access::read> alphaATex [[texture(3)]],
+    texture2d<float, access::write> outTex [[texture(4)]],
+    constant ABComparisonParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float fx = float(gid.x);
+    float splitPx = clamp(params.splitX, 0.0f, 1.0f) * float(w);
+    float halfDiv = max(1.0f, params.dividerWidthPx * 0.5f);
+
+    float3 outRGB = processedATex.read(gid).rgb;
+
+    if (params.mode == 1) {
+        // Split raw vs processed
+        if (abs(fx - splitPx) <= halfDiv) {
+            outRGB = float3(1.0f, 1.0f, 1.0f);
+        } else if (fx < splitPx) {
+            outRGB = rawTex.read(gid).rgb;
+        } else {
+            outRGB = processedATex.read(gid).rgb;
+        }
+    } else if (params.mode == 2) {
+        // Dual-model A/B
+        if (abs(fx - splitPx) <= halfDiv) {
+            outRGB = float3(0.18f, 0.88f, 1.0f);
+        } else if (fx < splitPx) {
+            outRGB = processedATex.read(gid).rgb;
+        } else {
+            outRGB = processedBTex.read(gid).rgb;
+        }
+    } else if (params.mode == 3) {
+        // Grayscale alpha matte
+        float a = clamp(alphaATex.read(gid).r, 0.0f, 1.0f);
+        outRGB = float3(a);
+    } else if (params.mode == 4) {
+        // Edge fringe heatmap (0.05 < alpha < 0.95 highlighted)
+        float a = clamp(alphaATex.read(gid).r, 0.0f, 1.0f);
+        float3 base = processedATex.read(gid).rgb * 0.45f;
+        if (a > 0.05f && a < 0.95f) {
+            float u = (a - 0.05f) / 0.90f; // 0..1
+            // cyan -> yellow -> magenta peaking in mid transition
+            float3 heat = (u < 0.5f)
+                ? mix(float3(0.0f, 0.95f, 1.0f), float3(1.0f, 0.92f, 0.1f), u * 2.0f)
+                : mix(float3(1.0f, 0.92f, 0.1f), float3(1.0f, 0.15f, 0.65f), (u - 0.5f) * 2.0f);
+            float intensity = mix(0.65f, 1.0f, 1.0f - abs(u - 0.5f) * 2.0f);
+            outRGB = mix(base, heat, intensity);
+        } else {
+            outRGB = base;
+        }
+    }
+
+    outTex.write(float4(clamp(outRGB, 0.0f, 1.0f), 1.0f), gid);
+}
