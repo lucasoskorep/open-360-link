@@ -286,8 +286,52 @@ public struct StudioWindowView: View {
             }
 
             // Bottom toast / error banner
-            VStack {
+            VStack(spacing: 6) {
                 Spacer()
+                if hostBridge.virtualCameraNeedsApproval {
+                    HStack(spacing: 8) {
+                        Image(systemName: "gear.badge.checkmark")
+                            .foregroundColor(.yellow)
+                        Text("Approve Open 360 Link Virtual Camera in System Settings → Login Items & Extensions → Camera Extensions.")
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Open System Settings") {
+                            hostBridge.onOpenVirtualCameraSettings?()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.yellow)
+                        .controlSize(.mini)
+                        Button("Refresh") {
+                            hostBridge.onRefreshVirtualCameraStatus?()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.yellow.opacity(0.45), lineWidth: 1))
+                } else if let vcamErr = hostBridge.virtualCameraErrorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text("Virtual Camera: \(vcamErr)")
+                            .font(.caption)
+                            .lineLimit(3)
+                        Spacer()
+                        Button("Dismiss") {
+                            hostBridge.virtualCameraErrorMessage = nil
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption2)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                }
+
                 if let err = studioVM.errorMessage {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -433,7 +477,7 @@ public struct StudioWindowView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 sidebarSection("Quick Presets") {
-                    HStack(spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                         presetButton(
                             title: "Studio 30",
                             isActive: studioVM.config.captureProfile == .studio4KTo1080p30
@@ -449,6 +493,23 @@ public struct StudioWindowView: View {
                                 label: "Studio 30"
                             )
                         }
+
+                        presetButton(
+                            title: "Hybrid R×V",
+                            isActive: studioVM.config.captureProfile == .studio4KTo1080p30
+                                && studioVM.config.primaryMattingEngine == .hybridRVMVision
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: "4K→1080p30, Hybrid RVM × Vision, Depth Bokeh (0.72), Guided+EMA+Spill"
+                        ) {
+                            applyPreset(
+                                profile: .studio4KTo1080p30,
+                                engine: .hybridRVMVision,
+                                background: .depthBokeh,
+                                blurIntensity: 0.72,
+                                label: "Hybrid R×V"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.hybridRVMVision.isAvailable)
 
                         presetButton(
                             title: "Smooth 60",

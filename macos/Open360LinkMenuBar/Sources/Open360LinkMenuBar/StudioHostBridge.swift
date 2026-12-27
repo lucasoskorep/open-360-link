@@ -8,8 +8,11 @@ public final class StudioHostBridge: ObservableObject {
     @Published public var virtualCameraAvailable: Bool = false
     @Published public var virtualCameraEnabled: Bool = false
     @Published public var virtualCameraStatusText: String = "Not Installed"
+    @Published public var virtualCameraNeedsApproval: Bool = false
+    @Published public var virtualCameraErrorMessage: String? = nil
     public var onInstallVirtualCamera: (() -> Void)?
     public var onSetVirtualCameraEnabled: ((Bool) -> Void)?
     public var onRefreshVirtualCameraStatus: (() -> Void)?
+    public var onOpenVirtualCameraSettings: (() -> Void)?
     public init() {}
 }

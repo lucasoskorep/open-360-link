@@ -84,6 +84,13 @@ private struct ABComparisonParams {
     var dividerWidthPx: Float
 }
 
+struct HybridFuseParams {
+    var dilateRadiusPx: Int32
+    var gateLow: Float
+    var gateHigh: Float
+    var interiorRescue: Float
+}
+
 /// Complete Metal + CoreML + MPS + MetalFX studio video processing pipeline.
 public final class MetalVideoPipeline {
     public let device: MTLDevice
@@ -110,6 +117,7 @@ public final class MetalVideoPipeline {
     private let pApplyLUT: MTLComputePipelineState
     private let pLanczosDownsample: MTLComputePipelineState
     private let pABComparison: MTLComputePipelineState
+    private let pHybridMaskFusion: MTLComputePipelineState
 
     // Backends
     private var primaryBackend: MattingBackend?
@@ -213,6 +221,7 @@ public final class MetalVideoPipeline {
         self.pApplyLUT = try Self.makePipeline(device: dev, library: library, name: "apply3DLUT")
         self.pLanczosDownsample = try Self.makePipeline(device: dev, library: library, name: "lanczosDownsample")
         self.pABComparison = try Self.makePipeline(device: dev, library: library, name: "abComparisonComposite")
+        self.pHybridMaskFusion = try Self.makePipeline(device: dev, library: library, name: "hybridMaskFusion")
 
         let d1 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
         d1.usage = [.shaderRead]
@@ -847,6 +856,38 @@ public final class MetalVideoPipeline {
         return out
     }
 
+    /// Run Hybrid RVM x Vision mask fusion directly (reusable by unit tests).
+    public func runHybridMaskFusion(
+        rvmAlpha: MTLTexture,
+        visionAlpha: MTLTexture,
+        dilateRadiusPx: Int32 = 14
+    ) throws -> MTLTexture {
+        let w = rvmAlpha.width
+        let h = rvmAlpha.height
+        let out = try makeSharedTexture(width: w, height: h, format: .r16Float, usage: [.shaderRead, .shaderWrite])
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+        var params = HybridFuseParams(
+            dilateRadiusPx: dilateRadiusPx,
+            gateLow: 0.10,
+            gateHigh: 0.45,
+            interiorRescue: 0.95
+        )
+        encode2D(
+            commandBuffer: cmd,
+            pipeline: pHybridMaskFusion,
+            textures: [rvmAlpha, visionAlpha, out],
+            bytes: &params,
+            byteLength: MemoryLayout<HybridFuseParams>.stride,
+            width: w,
+            height: h
+        )
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return out
+    }
+
     // MARK: - Private Pipeline Encoding
 
     private func encodeAlphaRefinement(
@@ -1109,6 +1150,8 @@ public final class MetalVideoPipeline {
             return nil
         case .rvm960x540:
             return CoreMLRVMBackend(variant: .rvm960x540)
+        case .hybridRVMVision:
+            return HybridRVMVisionBackend(fusionPipeline: pHybridMaskFusion)
         case .rvm512x288:
             return CoreMLRVMBackend(variant: .rvm512x288)
         case .visionBalanced:

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import OSLog
 import SystemExtensions
 
 public enum SystemExtensionStatus: Equatable, Sendable {
@@ -23,6 +25,7 @@ public enum SystemExtensionStatus: Equatable, Sendable {
 /// and mirrors live state into `StudioHostBridge.shared`.
 public final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate {
     public static let extensionIdentifier = "com.anthonyumeh.Open360LinkStudio.CameraExtension"
+    private let logger = Logger(subsystem: "com.anthonyumeh.Open360LinkStudio", category: "SystemExtension")
 
     public private(set) var status: SystemExtensionStatus = .notInstalled
     private let sinkClient: VirtualCameraSinkClient
@@ -37,26 +40,26 @@ public final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestD
     }
 
     public func hasEmbeddedExtension() -> Bool {
-        let sysExtDir = Bundle.main.bundleURL
+        let extURL = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Library/SystemExtensions", isDirectory: true)
-        guard let items = try? FileManager.default.contentsOfDirectory(
-            at: sysExtDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+            .appendingPathComponent("\(Self.extensionIdentifier).systemextension", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: extURL.path, isDirectory: &isDir),
+              isDir.boolValue,
+              let extBundle = Bundle(url: extURL),
+              extBundle.bundleIdentifier == Self.extensionIdentifier else {
             return false
         }
-        for item in items where item.pathExtension == "systemextension" {
-            if let extBundle = Bundle(url: item),
-               extBundle.bundleIdentifier == Self.extensionIdentifier {
-                return true
-            }
-            if item.lastPathComponent == "CameraExtension.systemextension" ||
-                item.lastPathComponent == "\(Self.extensionIdentifier).systemextension" {
-                return true
-            }
+        return true
+    }
+
+    public func openCameraExtensionsSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") else {
+            return
         }
-        return false
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func install() {
@@ -114,14 +117,30 @@ public final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestD
         status = newStatus
         Task { @MainActor in
             let available: Bool
+            let needsApproval: Bool
+            let errorText: String?
             switch newStatus {
             case .active:
                 available = true
-            case .notInstalled, .installing, .needsApproval, .error:
+                needsApproval = false
+                errorText = nil
+            case .needsApproval:
                 available = false
+                needsApproval = true
+                errorText = nil
+            case .error(let message):
+                available = false
+                needsApproval = false
+                errorText = message
+            case .notInstalled, .installing:
+                available = false
+                needsApproval = false
+                errorText = nil
             }
             self.bridge.virtualCameraAvailable = available
             self.bridge.virtualCameraStatusText = newStatus.displayText
+            self.bridge.virtualCameraNeedsApproval = needsApproval
+            self.bridge.virtualCameraErrorMessage = errorText
             if !available {
                 self.bridge.virtualCameraEnabled = false
             }
@@ -139,7 +158,9 @@ public final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestD
     }
 
     public func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
+        logger.notice("System extension \(request.identifier, privacy: .public) needs user approval in System Settings.")
         setStatus(.needsApproval)
+        openCameraExtensionsSettings()
     }
 
     public func request(
@@ -163,11 +184,15 @@ public final class SystemExtensionInstaller: NSObject, OSSystemExtensionRequestD
 
     public func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         let nsError = error as NSError
+        logger.error("System extension request failed: domain=\(nsError.domain, privacy: .public) code=\(nsError.code) description=\(nsError.localizedDescription, privacy: .public)")
         if nsError.domain == OSSystemExtensionErrorDomain,
            let code = OSSystemExtensionError.Code(rawValue: nsError.code) {
             switch code {
             case .requestCanceled:
                 setStatus(.notInstalled)
+                return
+            case .extensionNotFound:
+                setStatus(.error("Embedded extension bundle not found (expected \(Self.extensionIdentifier).systemextension)."))
                 return
             case .unsupportedParentBundleLocation:
                 setStatus(.error("Move Open 360 Link Studio.app to /Applications first."))

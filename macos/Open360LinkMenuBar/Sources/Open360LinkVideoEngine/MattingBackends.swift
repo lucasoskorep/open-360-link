@@ -465,6 +465,98 @@ public final class CoreMLRVMBackend: MattingBackend {
     }
 }
 
+// MARK: - Hybrid RVM x Vision Backend
+
+/// Intersects `CoreMLRVMBackend` (`960x540`) fine hair/glasses edges with a dilated
+/// `VisionPersonMattingBackend` (`.balanced`) person gate so disconnected background
+/// objects (e.g., hanging clothing) are suppressed without clipping fine subject fringes.
+public final class HybridRVMVisionBackend: MattingBackend {
+    public let name = "Hybrid R×V"
+
+    private let rvm: CoreMLRVMBackend
+    private let vision: VisionPersonMattingBackend
+    private let fusionPipeline: MTLComputePipelineState
+    private var outputTexture: MTLTexture?
+
+    public init(
+        fusionPipeline: MTLComputePipelineState,
+        customRVMModelURL: URL? = nil
+    ) {
+        self.rvm = CoreMLRVMBackend(variant: .rvm960x540, customModelURL: customRVMModelURL)
+        self.vision = VisionPersonMattingBackend(qualityLevel: .balanced)
+        self.fusionPipeline = fusionPipeline
+    }
+
+    public var isAvailable: Bool {
+        rvm.isAvailable
+    }
+
+    public func reset() {
+        rvm.reset()
+        vision.reset()
+    }
+
+    public func computeAlpha(
+        sourcePixelBuffer: CVPixelBuffer,
+        commandQueue: MTLCommandQueue,
+        device: MTLDevice
+    ) throws -> (texture: MTLTexture, elapsedMs: Double) {
+        let start = CFAbsoluteTimeGetCurrent()
+        let rvmRes = try rvm.computeAlpha(sourcePixelBuffer: sourcePixelBuffer, commandQueue: commandQueue, device: device)
+        let visionRes = try vision.computeAlpha(sourcePixelBuffer: sourcePixelBuffer, commandQueue: commandQueue, device: device)
+
+        let w = rvmRes.texture.width
+        let h = rvmRes.texture.height
+        let outTex: MTLTexture
+        if let existing = outputTexture, existing.width == w, existing.height == h, existing.pixelFormat == .r16Float {
+            outTex = existing
+        } else {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r16Float,
+                width: w,
+                height: h,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead, .shaderWrite]
+            desc.storageMode = .shared
+            guard let created = device.makeTexture(descriptor: desc) else {
+                throw VideoEngineError.textureCreationFailed("Hybrid R×V alpha texture \(w)x\(h)")
+            }
+            outputTexture = created
+            outTex = created
+        }
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            throw VideoEngineError.metalCommandQueueUnavailable
+        }
+
+        var params = HybridFuseParams(
+            dilateRadiusPx: 14,
+            gateLow: 0.10,
+            gateHigh: 0.45,
+            interiorRescue: 0.95
+        )
+        enc.setComputePipelineState(fusionPipeline)
+        enc.setTexture(rvmRes.texture, index: 0)
+        enc.setTexture(visionRes.texture, index: 1)
+        enc.setTexture(outTex, index: 2)
+        enc.setBytes(&params, length: MemoryLayout<HybridFuseParams>.stride, index: 0)
+        let tw = min(16, max(1, fusionPipeline.threadExecutionWidth))
+        let th = min(16, max(1, fusionPipeline.maxTotalThreadsPerThreadgroup / tw))
+        enc.dispatchThreads(
+            MTLSize(width: w, height: h, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1)
+        )
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        return (outTex, elapsedMs)
+    }
+}
+
 // MARK: - Vision Person Matting Backend
 
 /// Apple Vision person segmentation backend (`.fast` or `.balanced`).

@@ -130,9 +130,22 @@ if command -v xcodegen >/dev/null 2>&1 && command -v xcodebuild >/dev/null 2>&1 
         fi
       fi
 
-      if codesign --verify --deep --strict "$STUDIO_APP" >/dev/null 2>&1; then
+      EXT_BUNDLE="$STUDIO_APP/Contents/Library/SystemExtensions/com.anthonyumeh.Open360LinkStudio.CameraExtension.systemextension"
+      EXT_EXEC="$(/usr/bin/defaults read "$EXT_BUNDLE/Contents/Info.plist" CFBundleExecutable 2>/dev/null || true)"
+      if [[ ! -d "$EXT_BUNDLE" ]]; then
+        echo "WARNING: Expected extension bundle missing at $EXT_BUNDLE; falling back to SwiftPM bundle." >&2
+        rm -rf "$STUDIO_APP"
+      elif [[ "$EXT_EXEC" != "com.anthonyumeh.Open360LinkStudio.CameraExtension" ]]; then
+        echo "WARNING: Expected CFBundleExecutable com.anthonyumeh.Open360LinkStudio.CameraExtension, got '$EXT_EXEC'; falling back to SwiftPM bundle." >&2
+        rm -rf "$STUDIO_APP"
+      elif codesign --verify --deep --strict "$STUDIO_APP" >/dev/null 2>&1; then
         USED_XCODE_SIGNED=1
-        echo "    Signed Open 360 Link Studio.app (with CameraExtension.systemextension) verified cleanly."
+        if [[ -f "$EXT_BUNDLE/Contents/embedded.provisionprofile" ]]; then
+          echo "    NOTE: embedded.provisionprofile present in extension."
+        else
+          echo "    NOTE: embedded.provisionprofile absent in extension (continuing with Team-signed Xcode bundle)."
+        fi
+        echo "    Signed Open 360 Link Studio.app (with com.anthonyumeh.Open360LinkStudio.CameraExtension.systemextension) verified cleanly."
       else
         echo "WARNING: Signed Xcode bundle failed codesign --verify --deep --strict; falling back to SwiftPM bundle." >&2
         rm -rf "$STUDIO_APP"
@@ -186,7 +199,7 @@ if [[ "$USED_XCODE_SIGNED" -eq 0 ]]; then
   <key>CFBundleShortVersionString</key>
   <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>LSUIElement</key>
@@ -236,7 +249,7 @@ cat > "$GUI_APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -272,8 +285,13 @@ echo "  - $GUI_APP"
 
 if [[ "$INSTALL_TO_APPS" -eq 1 ]]; then
   echo "==> Installing into /Applications..."
+  pkill -TERM -x "Open 360 Link Studio" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    pgrep -x "Open 360 Link Studio" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
   rm -rf "/Applications/Open 360 Link Menu Bar.app" "/Applications/Open 360 Link Studio.app" "/Applications/Open 360 Link.app"
-  cp -R "$STUDIO_APP" "/Applications/Open 360 Link Studio.app"
-  cp -R "$GUI_APP" "/Applications/Open 360 Link.app"
+  ditto "$STUDIO_APP" "/Applications/Open 360 Link Studio.app"
+  ditto "$GUI_APP" "/Applications/Open 360 Link.app"
   echo "==> Installed Open 360 Link Studio.app and Open 360 Link.app to /Applications."
 fi

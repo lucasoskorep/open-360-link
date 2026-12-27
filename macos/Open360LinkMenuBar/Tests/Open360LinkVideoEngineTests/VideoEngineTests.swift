@@ -485,4 +485,69 @@ final class VideoEngineTests: XCTestCase {
             XCTAssertNotNil(out.pixelBuffer)
         }
     }
+
+    // MARK: - Hybrid RVM x Vision fusion
+
+    func testHybridMaskFusionSuppressesBackgroundObjectWhilePreservingHairFringe() throws {
+        let pipeline = try makePipeline()
+        let w = 128
+        let h = 128
+
+        var rvmVals = [UInt16](repeating: 0, count: w * h)
+        var visVals = [UInt16](repeating: 0, count: w * h)
+
+        let coreCenter = (x: 40, y: 64)
+        let coreRadius: Float = 16.0
+        let hairPt = (x: 62, y: 64) // 6px outside Vision core edge (within 14px dilation)
+        let bgObjCenter = (x: 100, y: 64) // 44px away from Vision edge (must be suppressed)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let dCore = hypot(Float(x - coreCenter.x), Float(y - coreCenter.y))
+                let dBg = hypot(Float(x - bgObjCenter.x), Float(y - bgObjCenter.y))
+
+                let vis: Float = dCore <= coreRadius ? 1.0 : 0.0
+                var rvm: Float = 0.0
+                if dCore <= coreRadius {
+                    rvm = 0.95
+                } else if x == hairPt.x && y == hairPt.y {
+                    rvm = 0.65
+                } else if dBg <= 6.0 {
+                    rvm = 1.0
+                }
+
+                visVals[i] = Float16(vis).bitPattern
+                rvmVals[i] = Float16(rvm).bitPattern
+            }
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let rvmTex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        let visTex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        rvmVals.withUnsafeBytes {
+            rvmTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2)
+        }
+        visVals.withUnsafeBytes {
+            visTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2)
+        }
+
+        let fusedTex = try pipeline.runHybridMaskFusion(rvmAlpha: rvmTex, visionAlpha: visTex, dilateRadiusPx: 14)
+        let fused = QualityMetrics.extractSingleChannel(from: fusedTex)
+
+        let coreAlpha = fused[coreCenter.y * w + coreCenter.x]
+        let hairAlpha = fused[hairPt.y * w + hairPt.x]
+        let bgObjAlpha = fused[bgObjCenter.y * w + bgObjCenter.x]
+
+        XCTAssertGreaterThan(coreAlpha, 0.90, "Person core should stay solid (got \(coreAlpha))")
+        XCTAssertGreaterThan(hairAlpha, 0.55, "Hair wisp within 14px of Vision edge should be preserved (got \(hairAlpha))")
+        XCTAssertLessThan(bgObjAlpha, 0.05, "Disconnected background object 44px away should be suppressed (got \(bgObjAlpha))")
+    }
 }

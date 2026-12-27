@@ -85,6 +85,7 @@ public enum WireFormatPreference: String, CaseIterable, Codable, Sendable, Ident
 /// Selectable foreground/person matting backend.
 public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     case rvm960x540
+    case hybridRVMVision
     case rvm512x288
     case visionBalanced
     case visionFast
@@ -96,6 +97,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
     public var displayName: String {
         switch self {
         case .rvm960x540: return "RVM 960×540 (CoreML)"
+        case .hybridRVMVision: return "Hybrid RVM × Vision"
         case .rvm512x288: return "RVM 512×288 (CoreML)"
         case .visionBalanced: return "Vision Balanced"
         case .visionFast: return "Vision Fast"
@@ -107,6 +109,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
     public var shortName: String {
         switch self {
         case .rvm960x540: return "RVM-960"
+        case .hybridRVMVision: return "Hybrid R×V"
         case .rvm512x288: return "RVM-512"
         case .visionBalanced: return "Vision-Bal"
         case .visionFast: return "Vision-Fast"
@@ -118,7 +121,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
     /// True if the required runtime API and model bundle are available on this system.
     public var isAvailable: Bool {
         switch self {
-        case .rvm960x540:
+        case .rvm960x540, .hybridRVMVision:
             return ModelLocator.findRVMModel(variant: .rvm960x540) != nil
         case .rvm512x288:
             return ModelLocator.findRVMModel(variant: .rvm512x288) != nil

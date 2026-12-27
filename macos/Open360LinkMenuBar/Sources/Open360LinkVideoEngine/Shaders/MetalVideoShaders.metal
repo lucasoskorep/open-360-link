@@ -78,6 +78,13 @@ struct ABComparisonParams {
     float dividerWidthPx;
 };
 
+struct HybridFuseParams {
+    int dilateRadiusPx;
+    float gateLow;
+    float gateHigh;
+    float interiorRescue;
+};
+
 inline float bt709Luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -764,4 +771,42 @@ kernel void abComparisonComposite(
     }
 
     outTex.write(float4(clamp(outRGB, 0.0f, 1.0f), 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Hybrid RVM x Vision Mask Fusion
+// ---------------------------------------------------------------------------
+
+kernel void hybridMaskFusion(
+    texture2d<float, access::sample> rvmAlpha [[texture(0)]],
+    texture2d<float, access::sample> visionAlpha [[texture(1)]],
+    texture2d<float, access::write> outAlpha [[texture(2)]],
+    constant HybridFuseParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outAlpha.get_width();
+    uint h = outAlpha.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float rvm = clamp(rvmAlpha.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    float visCenter = clamp(visionAlpha.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    float visDilated = visCenter;
+
+    float2 radiusUV = float(clamp(params.dilateRadiusPx, 1, 32)) / float2(w, h);
+    constexpr int kAngles = 16;
+    for (int i = 0; i < kAngles; ++i) {
+        float angle = (float(i) / float(kAngles)) * (2.0f * M_PI_F);
+        float2 dir = float2(cos(angle), sin(angle));
+        float sInner = clamp(visionAlpha.sample(linearClampSampler, uv + dir * (0.5f * radiusUV)).r, 0.0f, 1.0f);
+        float sOuter = clamp(visionAlpha.sample(linearClampSampler, uv + dir * radiusUV).r, 0.0f, 1.0f);
+        visDilated = max(visDilated, max(sInner, sOuter));
+    }
+
+    float gate = smoothstep(params.gateLow, params.gateHigh, visDilated);
+    float fused = rvm * gate;
+    float interior = smoothstep(0.82f, 0.96f, visCenter) * params.interiorRescue;
+    fused = max(fused, interior * visCenter);
+
+    outAlpha.write(float4(clamp(fused, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
 }

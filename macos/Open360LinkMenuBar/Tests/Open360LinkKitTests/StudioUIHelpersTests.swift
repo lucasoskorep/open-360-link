@@ -27,9 +27,20 @@ final class StudioUIHelpersTests: XCTestCase {
         XCTAssertFalse(bridge.virtualCameraAvailable)
         XCTAssertFalse(bridge.virtualCameraEnabled)
         XCTAssertEqual(bridge.virtualCameraStatusText, "Not Installed")
+        XCTAssertFalse(bridge.virtualCameraNeedsApproval)
+        XCTAssertNil(bridge.virtualCameraErrorMessage)
         XCTAssertNil(bridge.onInstallVirtualCamera)
         XCTAssertNil(bridge.onSetVirtualCameraEnabled)
         XCTAssertNil(bridge.onRefreshVirtualCameraStatus)
+        XCTAssertNil(bridge.onOpenVirtualCameraSettings)
+    }
+
+    func testHybridMattingEngineChoiceCodableRoundtrip() throws {
+        let encoded = try JSONEncoder().encode(MattingEngineChoice.hybridRVMVision)
+        let decoded = try JSONDecoder().decode(MattingEngineChoice.self, from: encoded)
+        XCTAssertEqual(decoded, .hybridRVMVision)
+        XCTAssertEqual(decoded.displayName, "Hybrid RVM × Vision")
+        XCTAssertEqual(decoded.shortName, "Hybrid R×V")
     }
 
     func testStudioPresetStoreRoundtrip() throws {

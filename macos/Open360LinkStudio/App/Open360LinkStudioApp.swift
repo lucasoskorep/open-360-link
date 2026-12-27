@@ -3,6 +3,7 @@ import SwiftUI
 
 private struct StudioLaunchCoordinatorView: View {
     @Environment(\.openWindow) private var openWindow
+    @State private var didHandleLaunch = false
     let autoOpenStudio: Bool
     let autoInstallVcam: Bool
 
@@ -10,6 +11,8 @@ private struct StudioLaunchCoordinatorView: View {
         Color.clear
             .frame(width: 0, height: 0)
             .onAppear {
+                guard !didHandleLaunch else { return }
+                didHandleLaunch = true
                 if autoOpenStudio {
                     openWindow(id: "studio")
                     NSApp.activate(ignoringOtherApps: true)
@@ -77,6 +80,9 @@ struct Open360LinkStudioApp: App {
         bridge.onRefreshVirtualCameraStatus = { [weak installer] in
             installer?.refreshStatus()
         }
+        bridge.onOpenVirtualCameraSettings = { [weak installer] in
+            installer?.openCameraExtensionsSettings()
+        }
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -89,16 +95,16 @@ struct Open360LinkStudioApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            VStack(spacing: 0) {
-                StudioLaunchCoordinatorView(
-                    autoOpenStudio: shouldAutoOpenStudio,
-                    autoInstallVcam: shouldAutoInstallVcam
-                )
-                MenuBarPopoverView(vm: cameraVM)
-            }
+            MenuBarPopoverView(vm: cameraVM)
         } label: {
             Image(systemName: cameraVM.menuBarIconName)
                 .accessibilityLabel("Open 360 Link Studio")
+                .background(
+                    StudioLaunchCoordinatorView(
+                        autoOpenStudio: shouldAutoOpenStudio,
+                        autoInstallVcam: shouldAutoInstallVcam
+                    )
+                )
         }
         .menuBarExtraStyle(.window)
 

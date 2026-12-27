@@ -204,6 +204,12 @@ public struct MenuBarPopoverView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
+                } else if hostBridge.virtualCameraNeedsApproval {
+                    Button("Open Settings") {
+                        hostBridge.onOpenVirtualCameraSettings?()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 } else if let install = hostBridge.onInstallVirtualCamera {
                     Button("Install") {
                         install()
