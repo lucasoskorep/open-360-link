@@ -1,0 +1,142 @@
+name: Open360LinkStudio
+options:
+  bundleIdPrefix: com.anthonyumeh
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+  xcodeVersion: "27.0"
+
+packages:
+  Open360LinkMenuBar:
+    path: ../Open360LinkMenuBar
+
+targets:
+  Open360LinkStudio:
+    type: application
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+          - Open360LinkStudio.entitlements
+      - path: HostBridge
+      - path: ../Open360LinkMenuBar/Sources/Open360LinkMenuBar
+        excludes:
+          - Open360LinkMenuBarApp.swift
+    dependencies:
+      - package: Open360LinkMenuBar
+        product: Open360LinkKit
+      - package: Open360LinkMenuBar
+        product: Open360LinkVideoEngine
+      - target: CameraExtension
+        embed: true
+        codeSign: true
+      - sdk: CoreMediaIO.framework
+      - sdk: SystemExtensions.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AVFoundation.framework
+      - sdk: Metal.framework
+      - sdk: AppKit.framework
+      - sdk: SwiftUI.framework
+    settings:
+      base:
+        PRODUCT_NAME: "Open 360 Link Studio"
+        PRODUCT_MODULE_NAME: Open360LinkStudio
+        PRODUCT_BUNDLE_IDENTIFIER: com.anthonyumeh.Open360LinkStudio
+        DEVELOPMENT_TEAM: 9GUK87VC23
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: App/Open360LinkStudio.entitlements
+        INFOPLIST_FILE: App/Info.plist
+        SWIFT_VERSION: "5.9"
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: "YES"
+        ENABLE_HARDENED_RUNTIME: "YES"
+        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.2.0"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+    postBuildScripts:
+      - name: Bundle Helpers Models Shaders and Icon
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          APP_CONTENTS="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}/Contents"
+          REPO_ROOT="$(cd "${SRCROOT}/../.." && pwd)"
+          mkdir -p "$APP_CONTENTS/MacOS" "$APP_CONTENTS/Resources/Models" "$APP_CONTENTS/Resources/Shaders"
+
+          SERVER_BIN="$REPO_ROOT/target/release/open-360-link-server"
+          if [[ -f "$SERVER_BIN" ]]; then
+            cp "$SERVER_BIN" "$APP_CONTENTS/MacOS/open-360-link-server"
+            chmod +x "$APP_CONTENTS/MacOS/open-360-link-server"
+            if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" && "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]]; then
+              /usr/bin/codesign --force --options runtime --timestamp=none \
+                --sign "${EXPANDED_CODE_SIGN_IDENTITY}" \
+                "$APP_CONTENTS/MacOS/open-360-link-server"
+            fi
+          fi
+
+          MODELS_DIR="$REPO_ROOT/macos/Open360LinkMenuBar/Models"
+          if [[ -d "$MODELS_DIR" ]]; then
+            for m in "$MODELS_DIR"/*.mlmodelc; do
+              [[ -d "$m" ]] || continue
+              rm -rf "$APP_CONTENTS/Resources/Models/$(basename "$m")"
+              cp -R "$m" "$APP_CONTENTS/Resources/Models/"
+            done
+          fi
+
+          SHADER_SRC="$REPO_ROOT/macos/Open360LinkMenuBar/Sources/Open360LinkVideoEngine/Shaders/MetalVideoShaders.metal"
+          if [[ -f "$SHADER_SRC" ]]; then
+            cp "$SHADER_SRC" "$APP_CONTENTS/Resources/Shaders/MetalVideoShaders.metal"
+          fi
+
+          ICON_ICNS="$SRCROOT/build/AppIcon.icns"
+          if [[ -f "$ICON_ICNS" ]]; then
+            cp "$ICON_ICNS" "$APP_CONTENTS/Resources/AppIcon.icns"
+          fi
+
+  CameraExtension:
+    type: system-extension
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: CameraExtension
+        excludes:
+          - Info.plist
+          - CameraExtension.entitlements
+    dependencies:
+      - sdk: CoreMediaIO.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: IOKit.framework
+    settings:
+      base:
+        PRODUCT_NAME: CameraExtension
+        PRODUCT_MODULE_NAME: CameraExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.anthonyumeh.Open360LinkStudio.CameraExtension
+        DEVELOPMENT_TEAM: 9GUK87VC23
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: CameraExtension/CameraExtension.entitlements
+        INFOPLIST_FILE: CameraExtension/Info.plist
+        SWIFT_VERSION: "5.9"
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: "YES"
+        ENABLE_HARDENED_RUNTIME: "YES"
+        SKIP_INSTALL: "YES"
+        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.2.0"
+
+schemes:
+  Open360LinkStudio:
+    build:
+      targets:
+        Open360LinkStudio: all
+        CameraExtension: all
+    run:
+      config: Debug
+    archive:
+      config: Release

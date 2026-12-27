@@ -3,6 +3,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
+MB_PKG_DIR="$REPO_ROOT/macos/Open360LinkMenuBar"
+STUDIO_DIR="$REPO_ROOT/macos/Open360LinkStudio"
+MODELS_DIR="$MB_PKG_DIR/Models"
+SHADER_SRC="$MB_PKG_DIR/Sources/Open360LinkVideoEngine/Shaders/MetalVideoShaders.metal"
+SIGN_IDENTITY="${OPEN_360_LINK_SIGN_IDENTITY:-Apple Development: Anthony Umeh (C6S3VF2A3C)}"
 INSTALL_TO_APPS=0
 
 for arg in "$@"; do
@@ -15,11 +20,20 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> Building Rust workspace (release)..."
+echo "==> [1/6] Building Rust workspace (release)..."
 (cd "$REPO_ROOT" && cargo build --release --workspace)
 
-echo "==> Building SwiftUI menu-bar app (release)..."
-(cd "$REPO_ROOT/macos/Open360LinkMenuBar" && swift build -c release)
+echo "==> [2/6] Ensuring compiled CoreML models exist..."
+if ! compgen -G "$MODELS_DIR/*.mlmodelc" >/dev/null; then
+  if [[ -x "$REPO_ROOT/scripts/convert-coreml-models.sh" ]]; then
+    "$REPO_ROOT/scripts/convert-coreml-models.sh"
+  else
+    echo "WARNING: No .mlmodelc bundles found in $MODELS_DIR and convert-coreml-models.sh is not executable." >&2
+  fi
+fi
+
+echo "==> [3/6] Building SwiftPM release targets (open-360-link-ab + Open360LinkMenuBar)..."
+(cd "$MB_PKG_DIR" && swift build -c release)
 
 mkdir -p "$DIST_DIR"
 
@@ -58,7 +72,139 @@ if render_svg_png "$REPO_ROOT/assets/open-360-link.svg" "$BASE_PNG" && command -
   iconutil -c icns "$ICONSET" -o "$ICON_ICNS"
 fi
 
-# 1. Package Open 360 Link.app (Full Desktop Rust GUI)
+bundle_studio_resources() {
+  local app_path="$1"
+  mkdir -p "$app_path/Contents/MacOS" "$app_path/Contents/Resources/Models" "$app_path/Contents/Resources/Shaders"
+  cp "$REPO_ROOT/target/release/open-360-link-server" "$app_path/Contents/MacOS/open-360-link-server"
+  chmod +x "$app_path/Contents/MacOS/open-360-link-server"
+
+  if compgen -G "$MODELS_DIR/*.mlmodelc" >/dev/null; then
+    for m in "$MODELS_DIR"/*.mlmodelc; do
+      rm -rf "$app_path/Contents/Resources/Models/$(basename "$m")"
+      cp -R "$m" "$app_path/Contents/Resources/Models/"
+    done
+  fi
+
+  if [[ -f "$SHADER_SRC" ]]; then
+    cp "$SHADER_SRC" "$app_path/Contents/Resources/Shaders/MetalVideoShaders.metal"
+  fi
+
+  if [[ -f "$ICON_ICNS" ]]; then
+    cp "$ICON_ICNS" "$app_path/Contents/Resources/AppIcon.icns"
+  fi
+}
+
+STUDIO_APP="$DIST_DIR/Open 360 Link Studio.app"
+rm -rf "$STUDIO_APP"
+USED_XCODE_SIGNED=0
+
+echo "==> [4/6] Building Open 360 Link Studio.app (Xcode + CameraExtension)..."
+if command -v xcodegen >/dev/null 2>&1 && command -v xcodebuild >/dev/null 2>&1 && [[ -f "$STUDIO_DIR/project.yml" ]]; then
+  mkdir -p "$STUDIO_DIR/build"
+  [[ -f "$ICON_ICNS" ]] && cp "$ICON_ICNS" "$STUDIO_DIR/build/AppIcon.icns"
+
+  XCODE_LOG="$ICON_TMP/xcodebuild.log"
+  if (cd "$STUDIO_DIR" && xcodegen generate --spec project.yml >/dev/null) && \
+     (cd "$STUDIO_DIR" && xcodebuild \
+        -project Open360LinkStudio.xcodeproj \
+        -scheme Open360LinkStudio \
+        -configuration Release \
+        -derivedDataPath "$STUDIO_DIR/build/DerivedData" \
+        -allowProvisioningUpdates \
+        build >"$XCODE_LOG" 2>&1); then
+    BUILT_STUDIO="$STUDIO_DIR/build/DerivedData/Build/Products/Release/Open 360 Link Studio.app"
+    if [[ -d "$BUILT_STUDIO" ]]; then
+      cp -R "$BUILT_STUDIO" "$STUDIO_APP"
+
+      # Preserve Xcode's signature & embedded provisioning profiles when postBuildScript already bundled everything.
+      if [[ ! -x "$STUDIO_APP/Contents/MacOS/open-360-link-server" ]] || \
+         [[ -f "$ICON_ICNS" && ! -f "$STUDIO_APP/Contents/Resources/AppIcon.icns" ]] || \
+         ! compgen -G "$STUDIO_APP/Contents/Resources/Models/*.mlmodelc" >/dev/null; then
+        bundle_studio_resources "$STUDIO_APP"
+        if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTITY"; then
+          codesign --force --options runtime --timestamp=none --sign "$SIGN_IDENTITY" \
+            "$STUDIO_APP/Contents/MacOS/open-360-link-server"
+          HOST_ENTITLEMENTS="$STUDIO_DIR/App/Open360LinkStudio.entitlements"
+          codesign --force --options runtime --timestamp=none --entitlements "$HOST_ENTITLEMENTS" \
+            --sign "$SIGN_IDENTITY" "$STUDIO_APP"
+        fi
+      fi
+
+      if codesign --verify --deep --strict "$STUDIO_APP" >/dev/null 2>&1; then
+        USED_XCODE_SIGNED=1
+        echo "    Signed Open 360 Link Studio.app (with CameraExtension.systemextension) verified cleanly."
+      else
+        echo "WARNING: Signed Xcode bundle failed codesign --verify --deep --strict; falling back to SwiftPM bundle." >&2
+        rm -rf "$STUDIO_APP"
+      fi
+    fi
+  else
+    echo "WARNING: Xcode signed build of Open360LinkStudio (with CameraExtension) failed." >&2
+    if [[ -f "$XCODE_LOG" ]]; then
+      echo "    Relevant xcodebuild diagnostics:" >&2
+      grep -E "error:|provisioning|No profiles|requires a provisioning|Failed to register|Code Signing" "$XCODE_LOG" | head -n 12 | sed 's/^/      /' >&2 || tail -n 12 "$XCODE_LOG" | sed 's/^/      /' >&2
+    fi
+    echo "    Falling back to ad-hoc SwiftPM Open 360 Link Studio.app (without unsigned .systemextension)." >&2
+  fi
+else
+  echo "WARNING: xcodegen or xcodebuild not available; using SwiftPM fallback bundle." >&2
+fi
+
+if [[ "$USED_XCODE_SIGNED" -eq 0 ]]; then
+  mkdir -p "$STUDIO_APP/Contents/MacOS" "$STUDIO_APP/Contents/Resources"
+  cp "$MB_PKG_DIR/.build/release/Open360LinkMenuBar" "$STUDIO_APP/Contents/MacOS/Open360LinkStudio"
+  chmod +x "$STUDIO_APP/Contents/MacOS/Open360LinkStudio"
+  bundle_studio_resources "$STUDIO_APP"
+
+  # Copy SwiftPM resource bundle if produced (contains MetalVideoShaders.metal for Bundle.module).
+  for rbundle in "$MB_PKG_DIR/.build/release/"*.bundle; do
+    [[ -d "$rbundle" ]] || continue
+    cp -R "$rbundle" "$STUDIO_APP/Contents/Resources/"
+  done
+
+  cat > "$STUDIO_APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Open 360 Link Studio</string>
+  <key>CFBundleExecutable</key>
+  <string>Open360LinkStudio</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.anthonyumeh.Open360LinkStudio</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Open 360 Link Studio</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.2.0</string>
+  <key>CFBundleVersion</key>
+  <string>2</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSCameraUsageDescription</key>
+  <string>Open 360 Link Studio captures from your connected Insta360 Link camera to run real-time Metal/CoreML processing.</string>
+  <key>NSSystemExtensionUsageDescription</key>
+  <string>Open 360 Link Studio uses a CoreMediaIO virtual camera extension (requires Team-signed Xcode build).</string>
+</dict>
+</plist>
+PLIST
+
+  codesign --force --deep --sign - "$STUDIO_APP"
+fi
+
+echo "==> [5/6] Packaging Open 360 Link.app (Rust Desktop GUI)..."
 GUI_APP="$DIST_DIR/Open 360 Link.app"
 rm -rf "$GUI_APP"
 mkdir -p "$GUI_APP/Contents/MacOS" "$GUI_APP/Contents/Resources"
@@ -103,62 +249,31 @@ PLIST
 
 codesign --force --deep --sign - "$GUI_APP"
 
-# 2. Package Open 360 Link Menu Bar.app (Native SwiftUI MenuBarExtra + Embedded Server)
-MB_APP="$DIST_DIR/Open 360 Link Menu Bar.app"
-rm -rf "$MB_APP"
-mkdir -p "$MB_APP/Contents/MacOS" "$MB_APP/Contents/Resources"
-cp "$REPO_ROOT/macos/Open360LinkMenuBar/.build/release/Open360LinkMenuBar" "$MB_APP/Contents/MacOS/Open360LinkMenuBar"
-cp "$REPO_ROOT/target/release/open-360-link-server" "$MB_APP/Contents/MacOS/open-360-link-server"
-chmod +x "$MB_APP/Contents/MacOS/Open360LinkMenuBar" "$MB_APP/Contents/MacOS/open-360-link-server"
-[[ -f "$ICON_ICNS" ]] && cp "$ICON_ICNS" "$MB_APP/Contents/Resources/AppIcon.icns"
-
-cat > "$MB_APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleDisplayName</key>
-  <string>Open 360 Link Menu Bar</string>
-  <key>CFBundleExecutable</key>
-  <string>Open360LinkMenuBar</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIdentifier</key>
-  <string>com.open360link.menubar</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>Open 360 Link Menu Bar</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
-  <key>CFBundleVersion</key>
-  <string>2</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-  <key>NSCameraUsageDescription</key>
-  <string>Open 360 Link Menu Bar controls your connected Insta360 Link webcam over USB.</string>
-</dict>
-</plist>
-PLIST
-
-codesign --force --deep --sign - "$MB_APP"
+echo "==> [6/6] Installing open-360-link-ab CLI..."
+AB_BIN="$MB_PKG_DIR/.build/release/open-360-link-ab"
+if [[ -f "$AB_BIN" ]]; then
+  AB_SHARE="$HOME/.local/share/open-360-link"
+  mkdir -p "$AB_SHARE" "$HOME/.local/bin"
+  install -m 755 "$AB_BIN" "$AB_SHARE/open-360-link-ab"
+  for rbundle in "$MB_PKG_DIR/.build/release/"*.bundle; do
+    [[ -d "$rbundle" ]] || continue
+    rm -rf "$AB_SHARE/$(basename "$rbundle")"
+    cp -R "$rbundle" "$AB_SHARE/"
+  done
+  ln -sf "$AB_SHARE/open-360-link-ab" "$HOME/.local/bin/open-360-link-ab"
+  echo "    Installed $HOME/.local/bin/open-360-link-ab (-> $AB_SHARE/open-360-link-ab)"
+else
+  echo "WARNING: $AB_BIN not found; skipping CLI install." >&2
+fi
 
 echo "==> Built bundles:"
+echo "  - $STUDIO_APP ($( [[ $USED_XCODE_SIGNED -eq 1 ]] && echo 'Team-signed + CameraExtension' || echo 'SwiftPM ad-hoc fallback' ))"
 echo "  - $GUI_APP"
-echo "  - $MB_APP"
 
 if [[ "$INSTALL_TO_APPS" -eq 1 ]]; then
   echo "==> Installing into /Applications..."
-  rm -rf "/Applications/Open 360 Link.app" "/Applications/Open 360 Link Menu Bar.app"
+  rm -rf "/Applications/Open 360 Link Menu Bar.app" "/Applications/Open 360 Link Studio.app" "/Applications/Open 360 Link.app"
+  cp -R "$STUDIO_APP" "/Applications/Open 360 Link Studio.app"
   cp -R "$GUI_APP" "/Applications/Open 360 Link.app"
-  cp -R "$MB_APP" "/Applications/Open 360 Link Menu Bar.app"
-  echo "==> Installed both apps to /Applications."
+  echo "==> Installed Open 360 Link Studio.app and Open 360 Link.app to /Applications."
 fi
