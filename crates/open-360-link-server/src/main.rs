@@ -1,10 +1,7 @@
 use clap::{Parser, ValueEnum};
-use open_360_link_protocol::{
-    CameraModel, Insta360CameraController, NusbTransport, UvcControlTransport,
-};
-use open_360_link_server::{build_router, new_mock_state, AppState, ServerTransport};
+use open_360_link_protocol::{CameraModel, NusbTransport, UvcControlTransport};
+use open_360_link_server::{build_router, new_mock_state, new_usb_state, AppState};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -80,8 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         info.device_address,
                         info.product_id
                     );
-                    let ctrl = Insta360CameraController::new(ServerTransport::Usb(usb));
-                    Arc::new(Mutex::new(ctrl))
+                    new_usb_state(usb)
                 }
                 Err(e) => {
                     tracing::warn!(

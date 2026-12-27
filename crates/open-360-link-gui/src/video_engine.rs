@@ -49,6 +49,50 @@ impl RgbFloat {
     }
 }
 
+/// Selects optimal macOS AVFoundation capture parameters `(pixel_format, hw_size, hw_fps)`
+/// for a target output resolution, frame rate, and retry attempt index.
+pub fn select_macos_capture_params(
+    out_w: usize,
+    out_h: usize,
+    fps: u32,
+    attempt: usize,
+) -> (&'static str, &'static str, u32) {
+    let use_nv12 = attempt >= 4
+        || (out_w == 1080 && out_h == 1920 && fps > 30)
+        || (out_w == 2176 && out_h == 3840);
+    let pixel_format = if use_nv12 { "nv12" } else { "uyvy422" };
+    if attempt >= 7 {
+        return (pixel_format, "1280x720", 30);
+    }
+    let hw_fps = if attempt < 6 { fps } else { fps.min(30) };
+    let hw_size = match (out_w, out_h) {
+        (3840, 2160) => "3840x2160",
+        (2176, 3840) => "2176x3840",
+        (1920, 1440) => "1920x1440",
+        (1280, 720) => "1280x720",
+        (1080, 1920) if attempt < 6 => "1080x1920",
+        _ => "1920x1080",
+    };
+    (pixel_format, hw_size, hw_fps)
+}
+
+fn downscale_thumbnail(src: &ColorImage, tw: usize, th: usize) -> ColorImage {
+    let sw = src.size[0].max(1);
+    let sh = src.size[1].max(1);
+    let mut pixels = Vec::with_capacity(tw * th);
+    for ty in 0..th {
+        let sy = (ty * sh) / th;
+        for tx in 0..tw {
+            let sx = (tx * sw) / tw;
+            pixels.push(src.pixels[sy * sw + sx]);
+        }
+    }
+    ColorImage {
+        size: [tw, th],
+        pixels,
+    }
+}
+
 /// Real-time live camera capture engine supporting hardware webcams via `ffmpeg`
 /// and a high-performance 60fps virtual studio simulator.
 pub struct VideoPreviewEngine {
@@ -67,7 +111,8 @@ pub struct VideoPreviewEngine {
     recording_child: Option<Child>,
     recording_path: Option<PathBuf>,
     texture_handle: Option<TextureHandle>,
-    latest_frame: Option<ColorImage>,
+    latest_thumb: Option<ColorImage>,
+    latest_virtual_frame: Option<ColorImage>,
     start_time: Instant,
     last_frame_time: Instant,
     auto_pan: f32,
@@ -107,7 +152,8 @@ impl VideoPreviewEngine {
             recording_child: None,
             recording_path: None,
             texture_handle: None,
-            latest_frame: None,
+            latest_thumb: None,
+            latest_virtual_frame: None,
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
             auto_pan: 0.0_f32,
@@ -302,7 +348,9 @@ impl VideoPreviewEngine {
         let fps = self.capture_fps;
 
         std::thread::spawn(move || {
-            let scale_filter = format!("scale={out_w}:{out_h}");
+            let scale_filter = format!(
+                "scale={out_w}:{out_h}:in_color_matrix=bt709:in_range=tv:out_range=full:flags=lanczos"
+            );
             let frame_size = out_w * out_h * 3;
             let mut buffer = vec![0u8; frame_size];
 
@@ -320,20 +368,9 @@ impl VideoPreviewEngine {
 
                 #[cfg(target_os = "macos")]
                 {
-                    // Insta360 Link AVFoundation natively supports 3840x2160, 1920x1080, 1280x720, 1080x1920
-                    // in '420v' (nv12) and '2vuy' (uyvy422). Using nv12 matches both the official
-                    // Insta360 Link Controller (`OpenDevice` at 0x10008770c) and Chrome/Google Meet.
-                    let hw_fps = if attempt < 6 {
-                        fps.to_string()
-                    } else {
-                        fps.min(30).to_string()
-                    };
-                    let hw_size = match (out_w, out_h) {
-                        (3840, 2160) => "3840x2160",
-                        (1280, 720) => "1280x720",
-                        (1080, 1920) if attempt < 6 => "1080x1920",
-                        _ => "1920x1080",
-                    };
+                    let (pixel_format, hw_size, hw_fps) =
+                        select_macos_capture_params(out_w, out_h, fps, attempt);
+                    let hw_fps_str = hw_fps.to_string();
                     cmd.args([
                         "-hide_banner",
                         "-loglevel",
@@ -341,14 +378,11 @@ impl VideoPreviewEngine {
                         "-f",
                         "avfoundation",
                         "-pixel_format",
-                        "nv12",
-                    ]);
-                    if attempt < 7 {
-                        cmd.args(["-framerate", &hw_fps, "-video_size", hw_size]);
-                    } else {
-                        cmd.args(["-framerate", "30", "-video_size", "1280x720"]);
-                    }
-                    cmd.args([
+                        pixel_format,
+                        "-framerate",
+                        &hw_fps_str,
+                        "-video_size",
+                        hw_size,
                         "-i",
                         &device_arg,
                         "-fps_mode",
@@ -503,8 +537,22 @@ impl VideoPreviewEngine {
         self.last_frame_time = now;
         let elapsed = self.start_time.elapsed().as_secs_f32();
 
+        let is_insta360_hw_stream = self
+            .active_device
+            .as_deref()
+            .map(|d| d.to_lowercase().contains("insta360"))
+            .unwrap_or(false);
+
         let cur_seq = self.frame_seq.load(Ordering::Acquire);
-        let effects_key = (state.filter_mode, state.makeup_enabled, state.makeup_intensity);
+        let effects_key = (
+            if is_insta360_hw_stream {
+                FilterMode::None
+            } else {
+                state.filter_mode
+            },
+            state.makeup_enabled,
+            state.makeup_intensity,
+        );
 
         // Fast-path: if physical capture is active and neither the frame nor host effects changed,
         // return the existing GPU texture handle without re-converting or re-uploading.
@@ -520,19 +568,16 @@ impl VideoPreviewEngine {
 
         let physical_opt = self.capture_frame.lock().ok().and_then(|guard| guard.clone());
         let is_physical_active = self.is_using_physical_capture() && physical_opt.is_some();
-        let is_insta360_hw_stream = self
-            .active_device
-            .as_deref()
-            .map(|d| d.to_lowercase().contains("insta360"))
-            .unwrap_or(false);
 
         let color_image = if is_physical_active {
             let (src_w, src_h, raw_rgb) = physical_opt.unwrap();
             self.last_rendered_seq = cur_seq;
             self.last_effects_key = effects_key;
+            self.latest_virtual_frame = None;
 
-            if is_insta360_hw_stream && !state.makeup_enabled && state.filter_mode == FilterMode::None {
-                // Zero-downscale native resolution fast path (360p, 720p, 1080p, 4K)
+            if is_insta360_hw_stream && !state.makeup_enabled {
+                // Zero-downscale native resolution fast path (360p, 720p, 1080p, 1440p, 4K).
+                // Hardware XU2 0x16 (`set_filter`) already applies `FilterMode`.
                 ColorImage::from_rgb([src_w, src_h], &raw_rgb)
             } else {
                 let (out_w, out_h) = if src_w > 1920 {
@@ -598,25 +643,27 @@ impl VideoPreviewEngine {
                     let _ = stdin.write_all(&rgb24);
                 }
             }
-            ColorImage {
+            let img = ColorImage {
                 size: [out_w, out_h],
                 pixels,
-            }
+            };
+            self.latest_virtual_frame = Some(img.clone());
+            img
         };
 
-        // Upload to TextureHandle
+        // Store compact 96x54 thumbnail instead of cloning the full-resolution frame every tick
+        self.latest_thumb = Some(downscale_thumbnail(&color_image, 96, 54));
+
+        // Upload to TextureHandle (move `color_image` without full-frame clone)
         let texture_options = TextureOptions::LINEAR;
-        let handle = if let Some(ref mut th) = self.texture_handle {
-            th.set(color_image.clone(), texture_options);
+        if let Some(ref mut th) = self.texture_handle {
+            th.set(color_image, texture_options);
             th.clone()
         } else {
-            let th = ctx.load_texture("camera_live_preview", color_image.clone(), texture_options);
+            let th = ctx.load_texture("camera_live_preview", color_image, texture_options);
             self.texture_handle = Some(th.clone());
             th
-        };
-
-        self.latest_frame = Some(color_image);
-        handle
+        }
     }
 
     /// Resizes and crops a physical camera RGB24 buffer based on PTZ state.
@@ -668,20 +715,19 @@ impl VideoPreviewEngine {
         out
     }
 
-    /// Applies host-side visual effects (Color Grading Filter LUTs and Makeup) when streaming
-    /// from a physical Insta360 camera that already performs PTZ and UVC PU/CT adjustments in hardware.
+    /// Applies host-side visual effects (Makeup) when streaming from a physical Insta360 camera
+    /// that already performs PTZ, UVC PU/CT adjustments, and XU2 0x16 color filters in hardware.
     fn apply_host_effects_only(&self, pixels: &mut [RgbFloat], state: &CameraAppState) {
         let makeup_weight = if state.makeup_enabled {
             state.makeup_intensity as f32 / 100.0_f32
         } else {
             0.0_f32
         };
-        if makeup_weight == 0.0_f32 && state.filter_mode == FilterMode::None {
+        if makeup_weight == 0.0_f32 {
             return;
         }
         for p in pixels.iter_mut() {
-            if makeup_weight > 0.0_f32
-                && p.r > p.g
+            if p.r > p.g
                 && p.g > p.b
                 && (p.r - p.g) > 0.04_f32
                 && (p.r - p.g) < 0.32_f32
@@ -691,7 +737,6 @@ impl VideoPreviewEngine {
                 p.g += 0.035_f32 * makeup_weight;
                 p.b += 0.035_f32 * makeup_weight;
             }
-            apply_filter_lut(p, state.filter_mode);
             p.r = p.r.clamp(0.0_f32, 1.0_f32);
             p.g = p.g.clamp(0.0_f32, 1.0_f32);
             p.b = p.b.clamp(0.0_f32, 1.0_f32);
@@ -1007,28 +1052,11 @@ impl VideoPreviewEngine {
         }
     }
 
-    /// Downscales the latest rendered frame to 96x54 thumbnail for UI preset tiles.
+    /// Returns the cached 96x54 thumbnail for UI preset tiles.
     pub fn capture_thumbnail(&self) -> ColorImage {
-        let tw = 96;
-        let th = 54;
-        if let Some(ref src) = self.latest_frame {
-            let sw = src.size[0];
-            let sh = src.size[1];
-            let mut pixels = Vec::with_capacity(tw * th);
-            for ty in 0..th {
-                let sy = (ty * sh) / th;
-                for tx in 0..tw {
-                    let sx = (tx * sw) / tw;
-                    pixels.push(src.pixels[sy * sw + sx]);
-                }
-            }
-            ColorImage {
-                size: [tw, th],
-                pixels,
-            }
-        } else {
-            ColorImage::new([tw, th], Color32::from_rgb(22, 24, 30))
-        }
+        self.latest_thumb
+            .clone()
+            .unwrap_or_else(|| ColorImage::new([96, 54], Color32::from_rgb(22, 24, 30)))
     }
 
     /// Saves the current frame to disk as a full-resolution PNG screenshot at the selected resolution.
@@ -1085,8 +1113,9 @@ impl VideoPreviewEngine {
         }
 
         let img = self
-            .latest_frame
+            .latest_virtual_frame
             .as_ref()
+            .or(self.latest_thumb.as_ref())
             .ok_or_else(|| "No video frame available to save".to_string())?;
 
         let out_w = self.capture_width.max(1);
@@ -1152,17 +1181,31 @@ impl VideoPreviewEngine {
             &fps_arg,
             "-i",
             "-",
+        ]);
+        #[cfg(target_os = "macos")]
+        cmd.args([
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            "16M",
+            "-realtime",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cmd.args([
             "-c:v",
             "libx264",
             "-preset",
             "ultrafast",
             "-pix_fmt",
             "yuv420p",
-        ])
-        .arg(&path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        ]);
+        cmd.arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
         let mut child = cmd
             .spawn()
@@ -1889,5 +1932,37 @@ fn apply_defocus_blur(pixels: &mut [RgbFloat], width: usize, height: usize, radi
             }
             pixels[row + x] = RgbFloat::new(sum_r / count, sum_g / count, sum_b / count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_select_macos_capture_params() {
+        // Landscape modes default to uyvy422 on attempts < 4
+        assert_eq!(select_macos_capture_params(3840, 2160, 30, 0), ("uyvy422", "3840x2160", 30));
+        assert_eq!(select_macos_capture_params(1920, 1440, 60, 0), ("uyvy422", "1920x1440", 60));
+        assert_eq!(select_macos_capture_params(1920, 1080, 60, 0), ("uyvy422", "1920x1080", 60));
+        assert_eq!(select_macos_capture_params(1280, 720, 60, 2), ("uyvy422", "1280x720", 60));
+        assert_eq!(select_macos_capture_params(640, 360, 30, 0), ("uyvy422", "1920x1080", 30));
+
+        // 1080x1920@30 uses uyvy422 on attempts < 4
+        assert_eq!(select_macos_capture_params(1080, 1920, 30, 0), ("uyvy422", "1080x1920", 30));
+        assert_eq!(select_macos_capture_params(1080, 1920, 30, 3), ("uyvy422", "1080x1920", 30));
+
+        // Vertical 60fps and 4K vertical automatically pick nv12
+        assert_eq!(select_macos_capture_params(1080, 1920, 60, 0), ("nv12", "1080x1920", 60));
+        assert_eq!(select_macos_capture_params(2176, 3840, 30, 0), ("nv12", "2176x3840", 30));
+
+        // Fallback attempts >= 4 switch to nv12
+        assert_eq!(select_macos_capture_params(3840, 2160, 30, 4), ("nv12", "3840x2160", 30));
+        assert_eq!(select_macos_capture_params(1920, 1080, 60, 4), ("nv12", "1920x1080", 60));
+        assert_eq!(select_macos_capture_params(1080, 1920, 30, 4), ("nv12", "1080x1920", 30));
+
+        // Attempt >= 7 falls back to 1280x720 @ 30fps in nv12
+        assert_eq!(select_macos_capture_params(3840, 2160, 60, 7), ("nv12", "1280x720", 30));
+        assert_eq!(select_macos_capture_params(2176, 3840, 30, 7), ("nv12", "1280x720", 30));
     }
 }

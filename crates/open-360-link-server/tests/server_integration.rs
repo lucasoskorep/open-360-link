@@ -606,3 +606,136 @@ async fn test_post_api_tracking_ai_zoom_and_reconnect() {
     assert!(v.get("is_mock").and_then(|b| b.as_bool()).is_some());
     assert!(v.get("snapshot").is_some());
 }
+
+#[tokio::test]
+async fn test_cached_state_refresh_query_and_delta_consistency() {
+    let state = new_mock_state(CameraModel::Link2);
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind ephemeral TCP listener");
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Warm the cache
+    let (status, _, body) = send_http_get(addr, "/api/state").await;
+    assert_eq!(status, 200);
+    let initial: CameraStateSnapshot = serde_json::from_str(&body).unwrap();
+    assert_eq!(initial.brightness, 50);
+
+    // Mutate hardware directly bypassing HTTP handlers
+    {
+        let inner = state.lock().unwrap();
+        inner.ctrl.set_brightness(82).unwrap();
+    }
+
+    // Default GET /api/state serves cached value (50)
+    let (status, _, body) = send_http_get(addr, "/api/state").await;
+    assert_eq!(status, 200);
+    let cached: CameraStateSnapshot = serde_json::from_str(&body).unwrap();
+    assert_eq!(cached.brightness, 50, "GET /api/state should serve cached snapshot");
+
+    // GET /api/state?refresh=true forces hardware read (82)
+    let (status, _, body) = send_http_get(addr, "/api/state?refresh=true").await;
+    assert_eq!(status, 200);
+    let refreshed: CameraStateSnapshot = serde_json::from_str(&body).unwrap();
+    assert_eq!(refreshed.brightness, 82, "GET /api/state?refresh=true should re-read hardware");
+
+    // Verify delta updates across every endpoint match a forced refresh
+    let (_, _, ptz_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/ptz",
+        r#"{"pan_arcsec": 18000, "tilt_arcsec": -9000, "zoom": 200, "auto_focus": false, "focus": 42, "roll": 5}"#,
+    )
+    .await;
+    let (_, _, mode_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/mode",
+        r#"{"mode": "DeskView", "pitch": -350, "zoom": 140}"#,
+    )
+    .await;
+    let (_, _, preset_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/preset",
+        r#"{"action": "save", "index": 2}"#,
+    )
+    .await;
+    let (_, _, img_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/image",
+        r#"{"brightness": 61, "contrast": 55, "saturation": 70, "sharpness": 60, "wb_auto": false, "wb_kelvin": 4800, "auto_exposure": false, "iso": 6400, "shutter_speed": 25, "ev_compensation": 1.2, "hdr": true, "filter_mode": "Cool"}"#,
+    )
+    .await;
+    let (_, _, track_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/tracking",
+        r#"{"ai_zoom": false, "track_speed": "Slow", "composition_style": "Head", "all_gestures": false, "gesture": ["VShape", true], "gesture_binding": ["Palm", "WhiteBoard"]}"#,
+    )
+    .await;
+    let (_, _, audio_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/audio",
+        r#"{"audio_mode": "MusicBalance", "audio_denoise": false}"#,
+    )
+    .await;
+    let (_, _, sys_body) = send_http_json(
+        addr,
+        "POST",
+        "/api/system",
+        r#"{"privacy_mode": true, "horizontal_correction": true, "power_line_frequency": "Hz50", "extend_function": ["HorizontalMirror", true]}"#,
+    )
+    .await;
+
+    // Spot-check intermediate delta responses parse cleanly
+    let _: CameraStateSnapshot = serde_json::from_str(&ptz_body).unwrap();
+    let _: CameraStateSnapshot = serde_json::from_str(&mode_body).unwrap();
+    let _: CameraStateSnapshot = serde_json::from_str(&preset_body).unwrap();
+    let _: CameraStateSnapshot = serde_json::from_str(&img_body).unwrap();
+    let _: CameraStateSnapshot = serde_json::from_str(&track_body).unwrap();
+    let _: CameraStateSnapshot = serde_json::from_str(&audio_body).unwrap();
+    let cached_final: CameraStateSnapshot = serde_json::from_str(&sys_body).unwrap();
+
+    let (_, _, refreshed_body) = send_http_get(addr, "/api/state?refresh=true").await;
+    let refreshed_final: CameraStateSnapshot = serde_json::from_str(&refreshed_body).unwrap();
+
+    assert_eq!(cached_final.pan_arcsec, refreshed_final.pan_arcsec);
+    assert_eq!(cached_final.tilt_arcsec, refreshed_final.tilt_arcsec);
+    assert_eq!(cached_final.zoom, refreshed_final.zoom);
+    assert_eq!(cached_final.real_zoom, refreshed_final.real_zoom);
+    assert_eq!(cached_final.auto_focus, refreshed_final.auto_focus);
+    assert_eq!(cached_final.focus, refreshed_final.focus);
+    assert_eq!(cached_final.roll, refreshed_final.roll);
+    assert_eq!(cached_final.video_mode, refreshed_final.video_mode);
+    assert_eq!(cached_final.video_aux.pitch, refreshed_final.video_aux.pitch);
+    assert_eq!(cached_final.video_aux.zoom, refreshed_final.video_aux.zoom);
+    assert_eq!(cached_final.preset_flags.slot_mask, refreshed_final.preset_flags.slot_mask);
+    assert_eq!(cached_final.brightness, refreshed_final.brightness);
+    assert_eq!(cached_final.contrast, refreshed_final.contrast);
+    assert_eq!(cached_final.saturation, refreshed_final.saturation);
+    assert_eq!(cached_final.sharpness, refreshed_final.sharpness);
+    assert_eq!(cached_final.wb_auto, refreshed_final.wb_auto);
+    assert_eq!(cached_final.wb_kelvin, refreshed_final.wb_kelvin);
+    assert_eq!(cached_final.auto_exposure, refreshed_final.auto_exposure);
+    assert_eq!(cached_final.iso, refreshed_final.iso);
+    assert_eq!(cached_final.shutter_speed, refreshed_final.shutter_speed);
+    assert!((cached_final.ev_compensation - refreshed_final.ev_compensation).abs() < 0.15);
+    assert_eq!(cached_final.filter_mode, refreshed_final.filter_mode);
+    assert_eq!(cached_final.track_speed, refreshed_final.track_speed);
+    assert_eq!(cached_final.composition_style, refreshed_final.composition_style);
+    assert_eq!(cached_final.gestures, refreshed_final.gestures);
+    assert_eq!(cached_final.gesture_bindings, refreshed_final.gesture_bindings);
+    assert_eq!(cached_final.audio_mode, refreshed_final.audio_mode);
+    assert_eq!(cached_final.audio_denoise, refreshed_final.audio_denoise);
+    assert_eq!(cached_final.privacy_mode, refreshed_final.privacy_mode);
+    assert_eq!(cached_final.horizontal_correction, refreshed_final.horizontal_correction);
+    assert_eq!(cached_final.power_line_frequency, refreshed_final.power_line_frequency);
+    assert_eq!(cached_final.extend_functions, refreshed_final.extend_functions);
+}

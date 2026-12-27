@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Query, State,
     },
     response::{Html, Response},
     routing::{get, post},
@@ -16,6 +16,7 @@ use open_360_link_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tower_http::cors::CorsLayer;
 
 /// Unified server transport allowing runtime switching between physical USB cameras
@@ -67,20 +68,272 @@ impl UvcControlTransport for ServerTransport {
     }
 }
 
-/// Shared application state wrapping the thread-safe camera controller.
-pub type AppState = Arc<Mutex<Insta360CameraController<ServerTransport>>>;
+const STATE_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Thread-safe server state wrapping the camera controller and a cached hardware snapshot
+/// updated via targeted deltas after mutations (refreshing in full on `?refresh=true`,
+/// cache expiry > 10s, factory reset, or reconnect).
+pub struct AppStateInner {
+    pub ctrl: Insta360CameraController<ServerTransport>,
+    cached: Option<(CameraStateSnapshot, Instant)>,
+}
+
+impl AppStateInner {
+    pub fn new(ctrl: Insta360CameraController<ServerTransport>) -> Self {
+        Self { ctrl, cached: None }
+    }
+
+    pub fn refresh_snapshot(&mut self) -> CameraStateSnapshot {
+        let snap = capture_snapshot(&self.ctrl);
+        self.cached = Some((snap.clone(), Instant::now()));
+        snap
+    }
+
+    pub fn get_snapshot(&mut self, force_refresh: bool) -> CameraStateSnapshot {
+        if !force_refresh {
+            if let Some((ref snap, updated_at)) = self.cached {
+                if updated_at.elapsed() < STATE_CACHE_TTL {
+                    return snap.clone();
+                }
+            }
+        }
+        self.refresh_snapshot()
+    }
+
+    fn cache_is_fresh(&self) -> bool {
+        self.cached
+            .as_ref()
+            .map(|(_, updated_at)| updated_at.elapsed() < STATE_CACHE_TTL)
+            .unwrap_or(false)
+    }
+
+    fn apply_ptz_and_update(&mut self, req: &PtzRequest) -> CameraStateSnapshot {
+        apply_ptz(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let mut snap = self.cached.as_ref().unwrap().0.clone();
+        if req.reset_gimbal {
+            if let Ok((p, t)) = self.ctrl.get_pantilt_absolute() {
+                snap.pan_arcsec = p;
+                snap.tilt_arcsec = t;
+            }
+            if let Ok(z) = self.ctrl.get_zoom() {
+                snap.zoom = z;
+                snap.real_zoom = self.ctrl.get_real_zoom_value().unwrap_or(z);
+            }
+        }
+        if req.stop
+            || req.pan_speed.is_some()
+            || req.pan_dir.is_some()
+            || req.tilt_speed.is_some()
+            || req.tilt_dir.is_some()
+        {
+            if let Ok((p, t)) = self.ctrl.get_pantilt_absolute() {
+                snap.pan_arcsec = p;
+                snap.tilt_arcsec = t;
+            }
+        }
+        if let Some(p) = req.pan_arcsec {
+            snap.pan_arcsec = p;
+        }
+        if let Some(t) = req.tilt_arcsec {
+            snap.tilt_arcsec = t;
+        }
+        if let Some(z) = req.zoom {
+            snap.zoom = z;
+            snap.real_zoom = self.ctrl.get_real_zoom_value().unwrap_or(z);
+        }
+        if let Some(r) = req.roll {
+            snap.roll = r;
+        }
+        if let Some(f) = req.focus {
+            snap.focus = f;
+        }
+        if let Some(af) = req.auto_focus {
+            snap.auto_focus = af;
+        }
+        self.cached.as_mut().unwrap().0 = snap.clone();
+        snap
+    }
+
+    fn apply_mode_and_update(&mut self, req: &ModeRequest) -> CameraStateSnapshot {
+        apply_mode(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let snap = &mut self.cached.as_mut().unwrap().0;
+        snap.video_mode = req.mode;
+        if let Some(p) = req.pitch {
+            snap.video_aux.pitch = p;
+        }
+        if let Some(z) = req.zoom {
+            snap.video_aux.zoom = z;
+        }
+        snap.clone()
+    }
+
+    fn apply_preset_and_update(&mut self, req: &PresetRequest) -> CameraStateSnapshot {
+        apply_preset(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let mut snap = self.cached.as_ref().unwrap().0.clone();
+        if let Ok(flags) = self.ctrl.get_preset_flags() {
+            snap.preset_flags = flags;
+        }
+        let action = req.action.to_ascii_lowercase();
+        if action == "recall" || action == "set" {
+            if let Ok((p, t)) = self.ctrl.get_pantilt_absolute() {
+                snap.pan_arcsec = p;
+                snap.tilt_arcsec = t;
+            }
+            if let Ok(z) = self.ctrl.get_zoom() {
+                snap.zoom = z;
+                snap.real_zoom = self.ctrl.get_real_zoom_value().unwrap_or(z);
+            }
+        }
+        self.cached.as_mut().unwrap().0 = snap.clone();
+        snap
+    }
+
+    fn apply_image_and_update(&mut self, req: &ImageRequest) -> CameraStateSnapshot {
+        apply_image(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let snap = &mut self.cached.as_mut().unwrap().0;
+        if let Some(b) = req.brightness {
+            snap.brightness = b;
+        }
+        if let Some(c) = req.contrast {
+            snap.contrast = c;
+        }
+        if let Some(s) = req.saturation {
+            snap.saturation = s;
+        }
+        if let Some(s) = req.sharpness {
+            snap.sharpness = s;
+        }
+        if let Some(wb_auto) = req.wb_auto {
+            snap.wb_auto = wb_auto;
+        }
+        if let Some(wb_k) = req.wb_kelvin {
+            snap.wb_kelvin = wb_k;
+        }
+        if let Some(ae) = req.auto_exposure {
+            snap.auto_exposure = ae;
+        }
+        if let Some(iso) = req.iso {
+            snap.iso = iso;
+        }
+        if let Some(shutter) = req.shutter_speed {
+            snap.shutter_speed = shutter;
+        }
+        if let Some(ev) = req.ev_compensation {
+            snap.ev_compensation = ev;
+        }
+        if let Some(hdr) = req.hdr {
+            set_pair(&mut snap.extend_functions, ExtendFunction::Hdr, hdr);
+        }
+        if let Some(fm) = req.filter_mode {
+            snap.filter_mode = fm;
+        }
+        snap.clone()
+    }
+
+    fn apply_tracking_and_update(&mut self, req: &TrackingRequest) -> CameraStateSnapshot {
+        apply_tracking(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let snap = &mut self.cached.as_mut().unwrap().0;
+        if let Some(ai_zoom) = req.ai_zoom {
+            set_pair(&mut snap.extend_functions, ExtendFunction::AiZoom, ai_zoom);
+        }
+        if let Some(speed) = req.track_speed {
+            snap.track_speed = speed;
+        }
+        if let Some(style) = req.composition_style {
+            snap.composition_style = style;
+        }
+        if let Some(all) = req.all_gestures {
+            set_pair(&mut snap.extend_functions, ExtendFunction::AllGestures, all);
+        }
+        if let Some((g, en)) = req.gesture {
+            set_pair(&mut snap.gestures, g, en);
+        }
+        if let Some((g, func)) = req.gesture_binding {
+            set_pair(&mut snap.gesture_bindings, g, func);
+        }
+        if let Some(ref areas) = req.forbidden_areas {
+            snap.forbidden_areas = areas.clone();
+        }
+        snap.clone()
+    }
+
+    fn apply_audio_and_update(&mut self, req: &AudioRequest) -> CameraStateSnapshot {
+        apply_audio(&self.ctrl, req);
+        if !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let mut snap = self.cached.as_ref().unwrap().0.clone();
+        if req.audio_mode.is_some() || req.audio_denoise.is_some() {
+            if let Ok(mode) = self.ctrl.get_audio_capture_mode() {
+                snap.audio_mode = mode;
+            }
+            if let Ok(denoise) = self.ctrl.get_audio_noise_reduction() {
+                snap.audio_denoise = denoise;
+            }
+        }
+        self.cached.as_mut().unwrap().0 = snap.clone();
+        snap
+    }
+
+    fn apply_system_and_update(&mut self, req: &SystemRequest) -> CameraStateSnapshot {
+        apply_system(&self.ctrl, req);
+        if req.factory_reset == Some(true) || !self.cache_is_fresh() {
+            return self.refresh_snapshot();
+        }
+        let snap = &mut self.cached.as_mut().unwrap().0;
+        if let Some(pm) = req.privacy_mode {
+            snap.privacy_mode = pm;
+        }
+        if let Some(hc) = req.horizontal_correction {
+            snap.horizontal_correction = hc;
+        }
+        if let Some(plf) = req.power_line_frequency {
+            snap.power_line_frequency = plf;
+        }
+        if let Some((func, en)) = req.extend_function {
+            set_pair(&mut snap.extend_functions, func, en);
+        }
+        snap.clone()
+    }
+}
+
+fn set_pair<K: PartialEq, V>(entries: &mut Vec<(K, V)>, key: K, val: V) {
+    if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+        *existing = val;
+    } else {
+        entries.push((key, val));
+    }
+}
+
+/// Shared application state wrapping the thread-safe camera controller and snapshot cache.
+pub type AppState = Arc<Mutex<AppStateInner>>;
 
 /// Creates a new `AppState` instance initialized with an in-memory simulated camera model.
 pub fn new_mock_state(model: CameraModel) -> AppState {
     let mock = MockCameraTransport::new(model);
     let ctrl = Insta360CameraController::new(ServerTransport::Mock(mock));
-    Arc::new(Mutex::new(ctrl))
+    Arc::new(Mutex::new(AppStateInner::new(ctrl)))
 }
 
 /// Creates a new `AppState` instance initialized with a physical USB camera transport.
 pub fn new_usb_state(transport: NusbTransport) -> AppState {
     let ctrl = Insta360CameraController::new(ServerTransport::Usb(transport));
-    Arc::new(Mutex::new(ctrl))
+    Arc::new(Mutex::new(AppStateInner::new(ctrl)))
 }
 
 /// Full camera hardware and software state snapshot.
@@ -543,14 +796,19 @@ pub fn apply_system<T: UvcControlTransport>(
 // Axum HTTP & WebSocket Handlers
 // ============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+pub struct StateQuery {
+    pub refresh: Option<bool>,
+}
+
 async fn index_handler() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
 async fn get_cameras_handler(State(state): State<AppState>) -> Json<CamerasResponse> {
     let active = {
-        let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-        ctrl.camera_info().clone()
+        let inner = state.lock().unwrap_or_else(|p| p.into_inner());
+        inner.ctrl.camera_info().clone()
     };
     let connected = match list_connected_cameras() {
         Ok(cams) if !cams.is_empty() => cams,
@@ -559,85 +817,81 @@ async fn get_cameras_handler(State(state): State<AppState>) -> Json<CamerasRespo
     Json(CamerasResponse { active, connected })
 }
 
-async fn get_state_handler(State(state): State<AppState>) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    Json(capture_snapshot(&ctrl))
+async fn get_state_handler(
+    State(state): State<AppState>,
+    Query(query): Query<StateQuery>,
+) -> Json<CameraStateSnapshot> {
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.get_snapshot(query.refresh.unwrap_or(false)))
 }
 
 async fn ptz_handler(
     State(state): State<AppState>,
     Json(req): Json<PtzRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_ptz(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_ptz_and_update(&req))
 }
 
 async fn mode_handler(
     State(state): State<AppState>,
     Json(req): Json<ModeRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_mode(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_mode_and_update(&req))
 }
 
 async fn preset_handler(
     State(state): State<AppState>,
     Json(req): Json<PresetRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_preset(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_preset_and_update(&req))
 }
 
 async fn image_handler(
     State(state): State<AppState>,
     Json(req): Json<ImageRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_image(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_image_and_update(&req))
 }
 
 async fn tracking_handler(
     State(state): State<AppState>,
     Json(req): Json<TrackingRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_tracking(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_tracking_and_update(&req))
 }
 
 async fn audio_handler(
     State(state): State<AppState>,
     Json(req): Json<AudioRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_audio(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_audio_and_update(&req))
 }
 
 async fn system_handler(
     State(state): State<AppState>,
     Json(req): Json<SystemRequest>,
 ) -> Json<CameraStateSnapshot> {
-    let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-    apply_system(&ctrl, &req);
-    Json(capture_snapshot(&ctrl))
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+    Json(inner.apply_system_and_update(&req))
 }
 
 async fn reconnect_handler(State(state): State<AppState>) -> Json<ReconnectResponse> {
-    let mut ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
+    let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
     let reconnected = match NusbTransport::open_first() {
         Ok(usb) => {
-            *ctrl = Insta360CameraController::new(ServerTransport::Usb(usb));
+            inner.ctrl = Insta360CameraController::new(ServerTransport::Usb(usb));
             true
         }
         Err(_) => false,
     };
-    let is_mock = ctrl.transport().is_mock();
-    let snapshot = capture_snapshot(&ctrl);
+    let is_mock = inner.ctrl.transport().is_mock();
+    let snapshot = inner.refresh_snapshot();
     Json(ReconnectResponse {
         reconnected,
         is_mock,
@@ -653,10 +907,10 @@ async fn ws_handler(
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, state: AppState) {
-    // 1. Send initial state snapshot upon connection
+    // 1. Send initial cached state snapshot upon connection
     let initial_snapshot = {
-        let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
-        capture_snapshot(&ctrl)
+        let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
+        inner.get_snapshot(false)
     };
     if let Ok(json_str) = serde_json::to_string(&initial_snapshot) {
         if socket.send(Message::Text(json_str.into())).await.is_err() {
@@ -664,7 +918,7 @@ async fn handle_ws_socket(mut socket: WebSocket, state: AppState) {
         }
     }
 
-    // 2. Process incoming client commands and reply with updated state snapshot
+    // 2. Process incoming client commands and reply with delta-updated state snapshot
     while let Some(msg_res) = socket.recv().await {
         let msg = match msg_res {
             Ok(m) => m,
@@ -694,18 +948,17 @@ async fn handle_ws_socket(mut socket: WebSocket, state: AppState) {
         };
 
         let updated_snapshot = {
-            let ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = state.lock().unwrap_or_else(|p| p.into_inner());
             match cmd {
-                WsClientMessage::GetState => {}
-                WsClientMessage::Ptz(req) => apply_ptz(&ctrl, &req),
-                WsClientMessage::Mode(req) => apply_mode(&ctrl, &req),
-                WsClientMessage::Preset(req) => apply_preset(&ctrl, &req),
-                WsClientMessage::Image(req) => apply_image(&ctrl, &req),
-                WsClientMessage::Tracking(req) => apply_tracking(&ctrl, &req),
-                WsClientMessage::Audio(req) => apply_audio(&ctrl, &req),
-                WsClientMessage::System(req) => apply_system(&ctrl, &req),
+                WsClientMessage::GetState => inner.get_snapshot(false),
+                WsClientMessage::Ptz(req) => inner.apply_ptz_and_update(&req),
+                WsClientMessage::Mode(req) => inner.apply_mode_and_update(&req),
+                WsClientMessage::Preset(req) => inner.apply_preset_and_update(&req),
+                WsClientMessage::Image(req) => inner.apply_image_and_update(&req),
+                WsClientMessage::Tracking(req) => inner.apply_tracking_and_update(&req),
+                WsClientMessage::Audio(req) => inner.apply_audio_and_update(&req),
+                WsClientMessage::System(req) => inner.apply_system_and_update(&req),
             }
-            capture_snapshot(&ctrl)
         };
 
         if let Ok(json_str) = serde_json::to_string(&updated_snapshot) {

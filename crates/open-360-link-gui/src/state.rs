@@ -56,33 +56,42 @@ pub enum BackgroundEffectMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoFormatPreset {
     Uhd4k30,
+    Qhd1440p60,
     Fhd1080p60,
     Fhd1080p30,
     Hd720p60,
     Hd720p30,
     Sd360p30,
+    Vertical4k2176x3840p30,
+    Vertical1080x1920p60,
     Vertical1080x1920p30,
 }
 
 impl VideoFormatPreset {
-    pub const ALL: [VideoFormatPreset; 7] = [
+    pub const ALL: [VideoFormatPreset; 10] = [
         Self::Uhd4k30,
+        Self::Qhd1440p60,
         Self::Fhd1080p60,
         Self::Fhd1080p30,
         Self::Hd720p60,
         Self::Hd720p30,
         Self::Sd360p30,
+        Self::Vertical4k2176x3840p30,
+        Self::Vertical1080x1920p60,
         Self::Vertical1080x1920p30,
     ];
 
     pub fn label(&self) -> &'static str {
         match self {
             Self::Uhd4k30 => "4K 30fps",
+            Self::Qhd1440p60 => "1920x1440 60fps",
             Self::Fhd1080p60 => "1080p 60fps",
             Self::Fhd1080p30 => "1080p 30fps",
             Self::Hd720p60 => "720p 60fps",
             Self::Hd720p30 => "720p 30fps",
             Self::Sd360p30 => "360p 30fps",
+            Self::Vertical4k2176x3840p30 => "2176x3840 30fps",
+            Self::Vertical1080x1920p60 => "1080x1920 60fps",
             Self::Vertical1080x1920p30 => "1080x1920 30fps",
         }
     }
@@ -90,26 +99,36 @@ impl VideoFormatPreset {
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Uhd4k30 => (3840, 2160),
+            Self::Qhd1440p60 => (1920, 1440),
             Self::Fhd1080p60 | Self::Fhd1080p30 => (1920, 1080),
             Self::Hd720p60 | Self::Hd720p30 => (1280, 720),
             Self::Sd360p30 => (640, 360),
-            Self::Vertical1080x1920p30 => (1088, 1920),
+            Self::Vertical4k2176x3840p30 => (2176, 3840),
+            Self::Vertical1080x1920p60 | Self::Vertical1080x1920p30 => (1080, 1920),
         }
     }
 
     pub fn fps(&self) -> u32 {
         match self {
-            Self::Fhd1080p60 | Self::Hd720p60 => 60,
+            Self::Qhd1440p60
+            | Self::Fhd1080p60
+            | Self::Hd720p60
+            | Self::Vertical1080x1920p60 => 60,
             _ => 30,
         }
     }
 
     pub fn is_4k(&self) -> bool {
-        matches!(self, Self::Uhd4k30)
+        matches!(self, Self::Uhd4k30 | Self::Vertical4k2176x3840p30)
     }
 
     pub fn is_vertical(&self) -> bool {
-        matches!(self, Self::Vertical1080x1920p30)
+        matches!(
+            self,
+            Self::Vertical1080x1920p30
+                | Self::Vertical1080x1920p60
+                | Self::Vertical4k2176x3840p30
+        )
     }
 }
 
@@ -153,14 +172,15 @@ pub struct ColorPresetSlot {
 }
 
 /// ISO discrete step values matching `Webcam.Controller.camera.isoList` (`ImageScreen.qml`).
-pub const ISO_LIST: [u16; 16] = [
-    100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200,
+pub const ISO_LIST: [u16; 19] = [
+    100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000,
+    5000, 6400,
 ];
 
 /// Shutter speed denominator list (`1/N` seconds) matching `Webcam.Controller.camera.shutterList`.
-pub const SHUTTER_DENOM_LIST: [u32; 20] = [
-    30, 40, 50, 60, 80, 100, 120, 160, 200, 240, 320, 400, 500, 640, 800, 1000, 1600, 2000, 4000,
-    8000,
+pub const SHUTTER_DENOM_LIST: [u32; 22] = [
+    24, 25, 30, 40, 50, 60, 80, 100, 120, 160, 200, 240, 320, 400, 500, 640, 800, 1000, 1600,
+    2000, 4000, 8000,
 ];
 
 /// Shared UI & camera state used across `main.rs`, `right_panel.rs`, and `video_engine.rs`.
@@ -332,10 +352,16 @@ pub struct PersistedAppSettings {
     pub ultimate_privacy: bool,
     #[serde(default)]
     pub preset_names: Vec<String>,
+    #[serde(default = "default_spline_points")]
+    pub spline_points: Vec<(f32, f32)>,
 }
 
 fn default_ai_zoom_enabled() -> bool {
     true
+}
+
+fn default_spline_points() -> Vec<(f32, f32)> {
+    vec![(0.0, 0.0), (0.33, 0.33), (0.67, 0.67), (1.0, 1.0)]
 }
 
 impl PersistedAppSettings {
@@ -535,8 +561,8 @@ impl Default for CameraAppState {
             auto_exposure: true,
             ev_compensation: 0.0,
             iso_index: 0,
-            shutter_index: 5, // 1/100s
-            spline_points: vec![(0.0, 0.0), (0.33, 0.33), (0.67, 0.67), (1.0, 1.0)],
+            shutter_index: 7, // 1/100s
+            spline_points: default_spline_points(),
             auto_focus: true,
             manual_focus: 50,
             auto_white_balance: true,
@@ -648,6 +674,7 @@ impl CameraAppState {
             audio_capture_mode: self.audio_capture_mode,
             ultimate_privacy: self.ultimate_privacy,
             preset_names: self.ptz_presets.iter().map(|s| s.name.clone()).collect(),
+            spline_points: self.spline_points.clone(),
         }
     }
 
@@ -696,5 +723,119 @@ impl CameraAppState {
                 slot.name = name.clone();
             }
         }
+        self.spline_points = if p.spline_points.len() >= 2 {
+            p.spline_points.clone()
+        } else {
+            default_spline_points()
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_video_format_presets_link2_pro_and_vertical_fix() {
+        assert_eq!(VideoFormatPreset::Vertical1080x1920p30.dimensions(), (1080, 1920));
+        assert_eq!(VideoFormatPreset::Vertical1080x1920p30.fps(), 30);
+        assert!(VideoFormatPreset::Vertical1080x1920p30.is_vertical());
+        assert!(!VideoFormatPreset::Vertical1080x1920p30.is_4k());
+
+        assert_eq!(VideoFormatPreset::Qhd1440p60.dimensions(), (1920, 1440));
+        assert_eq!(VideoFormatPreset::Qhd1440p60.fps(), 60);
+        assert!(!VideoFormatPreset::Qhd1440p60.is_vertical());
+        assert!(!VideoFormatPreset::Qhd1440p60.is_4k());
+
+        assert_eq!(VideoFormatPreset::Vertical1080x1920p60.dimensions(), (1080, 1920));
+        assert_eq!(VideoFormatPreset::Vertical1080x1920p60.fps(), 60);
+        assert!(VideoFormatPreset::Vertical1080x1920p60.is_vertical());
+        assert!(!VideoFormatPreset::Vertical1080x1920p60.is_4k());
+
+        assert_eq!(VideoFormatPreset::Vertical4k2176x3840p30.dimensions(), (2176, 3840));
+        assert_eq!(VideoFormatPreset::Vertical4k2176x3840p30.fps(), 30);
+        assert!(VideoFormatPreset::Vertical4k2176x3840p30.is_vertical());
+        assert!(VideoFormatPreset::Vertical4k2176x3840p30.is_4k());
+
+        assert_eq!(VideoFormatPreset::ALL.len(), 10);
+        assert!(VideoFormatPreset::ALL.contains(&VideoFormatPreset::Qhd1440p60));
+        assert!(VideoFormatPreset::ALL.contains(&VideoFormatPreset::Vertical1080x1920p60));
+        assert!(VideoFormatPreset::ALL.contains(&VideoFormatPreset::Vertical4k2176x3840p30));
+    }
+
+    #[test]
+    fn test_iso_and_shutter_lists_expanded() {
+        assert_eq!(ISO_LIST.len(), 19);
+        assert!(ISO_LIST.contains(&4000));
+        assert!(ISO_LIST.contains(&5000));
+        assert!(ISO_LIST.contains(&6400));
+        assert_eq!(*ISO_LIST.last().unwrap(), 6400);
+
+        assert_eq!(SHUTTER_DENOM_LIST.len(), 22);
+        assert_eq!(SHUTTER_DENOM_LIST[0], 24);
+        assert_eq!(SHUTTER_DENOM_LIST[1], 25);
+        assert_eq!(SHUTTER_DENOM_LIST[7], 100);
+    }
+
+    #[test]
+    fn test_spline_points_persistence_and_legacy_json() {
+        let mut state = CameraAppState::default();
+        let custom_spline = vec![(0.0, 0.05), (0.25, 0.35), (0.75, 0.65), (1.0, 0.95)];
+        state.spline_points = custom_spline.clone();
+
+        let persisted = state.to_persisted();
+        assert_eq!(persisted.spline_points, custom_spline);
+
+        let json = serde_json::to_string(&persisted).expect("serialize PersistedAppSettings");
+        let roundtrip: PersistedAppSettings =
+            serde_json::from_str(&json).expect("deserialize PersistedAppSettings");
+        assert_eq!(roundtrip.spline_points, custom_spline);
+
+        let mut restored = CameraAppState::default();
+        restored.apply_persisted(&roundtrip);
+        assert_eq!(restored.spline_points, custom_spline);
+
+        let legacy_json = r#"{
+            "format_preset": "Fhd1080p30",
+            "auto_exposure": true,
+            "ev_compensation": 0.0,
+            "iso_index": 0,
+            "shutter_index": 5,
+            "auto_focus": true,
+            "manual_focus": 50,
+            "auto_white_balance": true,
+            "wb_kelvin": 5000,
+            "brightness": 50,
+            "contrast": 50,
+            "saturation": 50,
+            "sharpness": 50,
+            "hdr_enabled": false,
+            "anti_flicker": "Auto",
+            "startup_params_enabled": false,
+            "filter_mode": "None",
+            "makeup_enabled": false,
+            "makeup_intensity": 45,
+            "track_speed": "Normal",
+            "enable_single_tap_tracking": true,
+            "enable_all_gestures": true,
+            "use_gesture_palm": true,
+            "use_gesture_v": true,
+            "use_gesture_l": true,
+            "audio_denoise": true,
+            "horizontal_mirror": false,
+            "vertical_mirror": false,
+            "smart_adjustment": false,
+            "horizontal_correction": false,
+            "roll_deg": 0.0,
+            "vertical_resolution_mode": false,
+            "forced_vertical_lock": false,
+            "low_resolution_mode": false
+        }"#;
+        let legacy: PersistedAppSettings =
+            serde_json::from_str(legacy_json).expect("legacy settings.json must deserialize");
+        assert_eq!(
+            legacy.spline_points,
+            vec![(0.0, 0.0), (0.33, 0.33), (0.67, 0.67), (1.0, 1.0)]
+        );
     }
 }

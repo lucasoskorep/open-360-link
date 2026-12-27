@@ -5,6 +5,10 @@ mod theme;
 mod transport;
 mod video_engine;
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, Stroke, Vec2};
@@ -21,10 +25,35 @@ use crate::theme::{apply_ins_theme, ins_bottom_mode_button, InsTheme};
 use crate::transport::{DeviceSelection, GuiTransport};
 use crate::video_engine::VideoPreviewEngine;
 
+struct HwPollRequest {
+    generation: u64,
+    controller: Arc<Insta360CameraController<GuiTransport>>,
+    poll_mode: bool,
+    poll_ptz: bool,
+}
+
+struct HwPollResult {
+    generation: u64,
+    video_mode: Option<VideoMode>,
+    pantilt_arcsec: Option<(i32, i32)>,
+}
+
+struct ResetBoolOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetBoolOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Top-level application struct for Insta360 Link Controller.
 pub struct Insta360App {
     state: CameraAppState,
-    controller: Insta360CameraController<GuiTransport>,
+    controller: Arc<Insta360CameraController<GuiTransport>>,
+    controller_gen: u64,
+    hw_poll_req_tx: mpsc::Sender<HwPollRequest>,
+    hw_poll_res_rx: mpsc::Receiver<HwPollResult>,
+    hw_poll_in_flight: Arc<AtomicBool>,
     video_engine: VideoPreviewEngine,
     connected_cameras: Vec<DiscoveredCamera>,
     selected_device: DeviceSelection,
@@ -63,13 +92,42 @@ impl Insta360App {
             )
         };
 
+        let (hw_poll_req_tx, hw_poll_req_rx) = mpsc::channel::<HwPollRequest>();
+        let (hw_poll_res_tx, hw_poll_res_rx) = mpsc::channel::<HwPollResult>();
+        let hw_poll_in_flight = Arc::new(AtomicBool::new(false));
+        let worker_in_flight = hw_poll_in_flight.clone();
+        std::thread::spawn(move || {
+            while let Ok(req) = hw_poll_req_rx.recv() {
+                let _reset = ResetBoolOnDrop(worker_in_flight.clone());
+                let video_mode = if req.poll_mode {
+                    req.controller.get_video_mode().ok().map(|(m, _)| m)
+                } else {
+                    None
+                };
+                let pantilt_arcsec = if req.poll_ptz {
+                    req.controller.get_pantilt_absolute().ok()
+                } else {
+                    None
+                };
+                let _ = hw_poll_res_tx.send(HwPollResult {
+                    generation: req.generation,
+                    video_mode,
+                    pantilt_arcsec,
+                });
+            }
+        });
+
         let state = CameraAppState::default();
         let self_test_enabled = std::env::var("INSTA360_GUI_SELF_TEST")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let mut app = Self {
             state,
-            controller,
+            controller: Arc::new(controller),
+            controller_gen: 0,
+            hw_poll_req_tx,
+            hw_poll_res_rx,
+            hw_poll_in_flight,
             video_engine,
             connected_cameras,
             selected_device,
@@ -87,7 +145,8 @@ impl Insta360App {
     fn auto_select_insta360_video_feed(&mut self) {
         let (w, h) = self.state.format_preset.dimensions();
         let fps = self.state.format_preset.fps();
-        if (fps > 30 || self.state.format_preset.is_vertical())
+        if ((self.controller.model() == CameraModel::Link && fps > 30)
+            || self.state.format_preset.is_vertical())
             && !self.state.vertical_resolution_mode
         {
             self.state.vertical_resolution_mode = true;
@@ -121,7 +180,8 @@ impl Insta360App {
             DeviceSelection::Usb(cam) => match NusbTransport::open_by_info(cam.clone()) {
                 Ok(transport) => {
                     self.controller =
-                        Insta360CameraController::new(GuiTransport::Usb(transport));
+                        Arc::new(Insta360CameraController::new(GuiTransport::Usb(transport)));
+                    self.controller_gen = self.controller_gen.wrapping_add(1);
                     self.selected_device = selection;
                     self.sync_device_info();
                     self.auto_select_insta360_video_feed();
@@ -135,7 +195,9 @@ impl Insta360App {
             },
             DeviceSelection::Simulate(model) => {
                 let mock = MockCameraTransport::new(model);
-                self.controller = Insta360CameraController::new(GuiTransport::Mock(mock));
+                self.controller =
+                    Arc::new(Insta360CameraController::new(GuiTransport::Mock(mock)));
+                self.controller_gen = self.controller_gen.wrapping_add(1);
                 self.selected_device = selection;
                 self.video_engine.stop_physical_capture();
                 self.sync_device_info();
@@ -538,7 +600,8 @@ impl Insta360App {
                         {
                             let (w, h) = preset.dimensions();
                             let fps = preset.fps();
-                            if (fps > 30 || preset.is_vertical())
+                            if ((self.controller.model() == CameraModel::Link && fps > 30)
+                                || preset.is_vertical())
                                 && !self.state.vertical_resolution_mode
                             {
                                 self.video_engine.stop_physical_capture();
@@ -1115,9 +1178,7 @@ impl Insta360App {
     // Compact Floating Toolbar Mode (Toolbar.qml - 780x74 or 780x280 with popup)
     // ========================================================================
     fn render_toolbar_mode(&mut self, ctx: &egui::Context, theme: &InsTheme) {
-        // Keep physical camera frame pipeline alive in background so AI tracking and hardware commands work
-        let _ = self.video_engine.render_frame(ctx, &mut self.state);
-
+        // Skip preview frame decode & GPU upload while the video viewport is hidden.
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -2044,7 +2105,8 @@ impl eframe::App for Insta360App {
         if self.video_engine.capture_dimensions() != (target_w as usize, target_h as usize)
             || self.video_engine.capture_fps() != target_fps
         {
-            if (target_fps > 30 || self.state.format_preset.is_vertical())
+            if ((self.controller.model() == CameraModel::Link && target_fps > 30)
+                || self.state.format_preset.is_vertical())
                 && !self.state.vertical_resolution_mode
             {
                 self.video_engine.stop_physical_capture();
@@ -2160,12 +2222,41 @@ impl eframe::App for Insta360App {
             }
         }
 
-        // 4. Periodic hardware sync (`onGetVideoModeTimeOut` every 500ms)
+        // 4. Periodic non-blocking hardware sync (`onGetVideoModeTimeOut` every 500ms)
+        // Drain any completed background polls without ever blocking the egui UI thread.
+        while let Ok(res) = self.hw_poll_res_rx.try_recv() {
+            if res.generation != self.controller_gen
+                || self.state.last_ptz_cmd != (0, 0, 0, 0)
+                || self.state.pending_ptz_restore.is_some()
+            {
+                continue;
+            }
+            if !self.state.ready_auto_track {
+                if let Some(hw_mode) = res.video_mode {
+                    if hw_mode != self.state.video_mode {
+                        self.state.video_mode = hw_mode;
+                        if hw_mode == VideoMode::Normal {
+                            self.state.tracked_targets.clear();
+                        }
+                    }
+                }
+            }
+            if self.state.video_mode == VideoMode::Normal && !self.state.ready_auto_track {
+                if let Some((pan_arc, tilt_arc)) = res.pantilt_arcsec {
+                    self.state.pan_deg =
+                        (pan_arc as f32 / 3600.0_f32).clamp(-130.0_f32, 130.0_f32);
+                    self.state.tilt_deg =
+                        (tilt_arc as f32 / 3600.0_f32).clamp(-90.0_f32, 90.0_f32);
+                }
+            }
+        }
+
         // IMPORTANT: Do NOT poll `GetTrackObjLists` (`XU1 0x14`) or `GetPanTiltAbsoluteValue` (`XU1 0x1a`)
         // while `AutoTracking` is locked and active (`19_40_33.log` lines 412-419)!
         if self.state.stream_initialized
             && self.state.last_ptz_cmd == (0, 0, 0, 0)
             && self.state.pending_ptz_restore.is_none()
+            && !self.hw_poll_in_flight.load(Ordering::Acquire)
         {
             let should_sync = self
                 .state
@@ -2174,22 +2265,19 @@ impl eframe::App for Insta360App {
                 .unwrap_or(true);
             if should_sync {
                 self.state.last_hw_sync = Some(Instant::now());
-                if !self.state.ready_auto_track {
-                    if let Ok((hw_mode, _)) = self.controller.get_video_mode() {
-                        if hw_mode != self.state.video_mode {
-                            self.state.video_mode = hw_mode;
-                            if hw_mode == VideoMode::Normal {
-                                self.state.tracked_targets.clear();
-                            }
-                        }
-                    }
-                }
-                if self.state.video_mode == VideoMode::Normal && !self.state.ready_auto_track {
-                    if let Ok((pan_arc, tilt_arc)) = self.controller.get_pantilt_absolute() {
-                        self.state.pan_deg =
-                            (pan_arc as f32 / 3600.0_f32).clamp(-130.0_f32, 130.0_f32);
-                        self.state.tilt_deg =
-                            (tilt_arc as f32 / 3600.0_f32).clamp(-90.0_f32, 90.0_f32);
+                let poll_mode = !self.state.ready_auto_track;
+                let poll_ptz =
+                    self.state.video_mode == VideoMode::Normal && !self.state.ready_auto_track;
+                if poll_mode || poll_ptz {
+                    self.hw_poll_in_flight.store(true, Ordering::Release);
+                    let req = HwPollRequest {
+                        generation: self.controller_gen,
+                        controller: self.controller.clone(),
+                        poll_mode,
+                        poll_ptz,
+                    };
+                    if self.hw_poll_req_tx.send(req).is_err() {
+                        self.hw_poll_in_flight.store(false, Ordering::Release);
                     }
                 }
             }
@@ -2404,7 +2492,7 @@ impl eframe::App for Insta360App {
                             ui,
                             ctx,
                             &mut self.state,
-                            &mut self.controller,
+                            &self.controller,
                             &self.video_engine,
                             &theme,
                         );

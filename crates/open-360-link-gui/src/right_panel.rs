@@ -70,7 +70,7 @@ pub fn render_right_settings_panel<T: UvcControlTransport>(
     ui: &mut Ui,
     ctx: &Context,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
@@ -118,7 +118,7 @@ fn render_view_tab<T: UvcControlTransport>(
     ui: &mut Ui,
     ctx: &Context,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
@@ -276,7 +276,7 @@ fn render_effects_tab<T: UvcControlTransport>(
     ui: &mut Ui,
     ctx: &Context,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
@@ -349,7 +349,16 @@ fn render_effects_tab<T: UvcControlTransport>(
             // ISO Slider
             let mut iso_idx = state.iso_index as i32;
             let iso_suffix = format!(" ({})", ISO_LIST.get(state.iso_index).copied().unwrap_or(100));
-            if ins_slider_i32(ui, Some("ISO"), &mut iso_idx, 0, 15, &iso_suffix, true, theme) {
+            if ins_slider_i32(
+                ui,
+                Some("ISO"),
+                &mut iso_idx,
+                0,
+                (ISO_LIST.len() - 1) as i32,
+                &iso_suffix,
+                true,
+                theme,
+            ) {
                 state.iso_index = iso_idx as usize;
                 if let Some(&iso_val) = ISO_LIST.get(state.iso_index) {
                     let _ = ctrl.set_iso(iso_val);
@@ -362,7 +371,16 @@ fn render_effects_tab<T: UvcControlTransport>(
                 " (1/{}s)",
                 SHUTTER_DENOM_LIST.get(state.shutter_index).copied().unwrap_or(100)
             );
-            if ins_slider_i32(ui, Some("Shutter"), &mut shutter_idx, 0, 19, &shutter_suffix, true, theme) {
+            if ins_slider_i32(
+                ui,
+                Some("Shutter"),
+                &mut shutter_idx,
+                0,
+                (SHUTTER_DENOM_LIST.len() - 1) as i32,
+                &shutter_suffix,
+                true,
+                theme,
+            ) {
                 state.shutter_index = shutter_idx as usize;
                 if let Some(&shutter_denom) = SHUTTER_DENOM_LIST.get(state.shutter_index) {
                     let _ = ctrl.set_shutter_speed(shutter_denom);
@@ -723,7 +741,7 @@ fn render_effects_tab<T: UvcControlTransport>(
 fn render_more_tab<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     // ------------------------------------------------------------------------
@@ -1050,7 +1068,7 @@ fn render_more_tab<T: UvcControlTransport>(
 fn render_joystick_pad<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(128.0_f32), Sense::click_and_drag());
@@ -1167,7 +1185,7 @@ fn render_joystick_pad<T: UvcControlTransport>(
 fn render_viewport_crop_box<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(168.0_f32, 128.0_f32), Sense::click_and_drag());
@@ -1236,7 +1254,7 @@ fn render_viewport_crop_box<T: UvcControlTransport>(
 fn render_zoom_rocker<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(52.0_f32, 124.0_f32), Sense::hover());
@@ -1290,7 +1308,7 @@ fn render_ptz_presets<T: UvcControlTransport>(
     ui: &mut Ui,
     ctx: &Context,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
@@ -1496,7 +1514,7 @@ fn render_ptz_presets<T: UvcControlTransport>(
 fn render_composition_cards<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     let cards = [
@@ -1578,7 +1596,7 @@ fn render_composition_cards<T: UvcControlTransport>(
 fn render_exposure_curve_canvas<T: UvcControlTransport>(
     ui: &mut Ui,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     theme: &InsTheme,
 ) {
     ui.horizontal(|ui| {
@@ -1727,7 +1745,7 @@ fn render_color_presets<T: UvcControlTransport>(
     ui: &mut Ui,
     ctx: &Context,
     state: &mut CameraAppState,
-    ctrl: &mut Insta360CameraController<T>,
+    ctrl: &Insta360CameraController<T>,
     video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
