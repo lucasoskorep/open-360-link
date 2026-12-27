@@ -89,6 +89,26 @@ struct HybridFuseParams {
     var gateLow: Float
     var gateHigh: Float
     var interiorRescue: Float
+    var interiorLow: Float
+    var interiorHigh: Float
+
+    static let personBalanced = HybridFuseParams(
+        dilateRadiusPx: 16,
+        gateLow: 0.10,
+        gateHigh: 0.45,
+        interiorRescue: 0.95,
+        interiorLow: 0.82,
+        interiorHigh: 0.96
+    )
+
+    static let foregroundInstance = HybridFuseParams(
+        dilateRadiusPx: 16,
+        gateLow: 0.08,
+        gateHigh: 0.35,
+        interiorRescue: 0.98,
+        interiorLow: 0.55,
+        interiorHigh: 0.85
+    )
 }
 
 /// Complete Metal + CoreML + MPS + MetalFX studio video processing pipeline.
@@ -860,7 +880,12 @@ public final class MetalVideoPipeline {
     public func runHybridMaskFusion(
         rvmAlpha: MTLTexture,
         visionAlpha: MTLTexture,
-        dilateRadiusPx: Int32 = 14
+        dilateRadiusPx: Int32 = 16,
+        gateLow: Float = 0.10,
+        gateHigh: Float = 0.45,
+        interiorRescue: Float = 0.95,
+        interiorLow: Float = 0.82,
+        interiorHigh: Float = 0.96
     ) throws -> MTLTexture {
         let w = rvmAlpha.width
         let h = rvmAlpha.height
@@ -870,9 +895,11 @@ public final class MetalVideoPipeline {
         }
         var params = HybridFuseParams(
             dilateRadiusPx: dilateRadiusPx,
-            gateLow: 0.10,
-            gateHigh: 0.45,
-            interiorRescue: 0.95
+            gateLow: gateLow,
+            gateHigh: gateHigh,
+            interiorRescue: interiorRescue,
+            interiorLow: interiorLow,
+            interiorHigh: interiorHigh
         )
         encode2D(
             commandBuffer: cmd,
@@ -1151,7 +1178,9 @@ public final class MetalVideoPipeline {
         case .rvm960x540:
             return CoreMLRVMBackend(variant: .rvm960x540)
         case .hybridRVMVision:
-            return HybridRVMVisionBackend(fusionPipeline: pHybridMaskFusion)
+            return HybridRVMVisionBackend(fusionPipeline: pHybridMaskFusion, mode: .personBalanced)
+        case .hybridRVMVisionFG:
+            return HybridRVMVisionBackend(fusionPipeline: pHybridMaskFusion, mode: .foregroundInstance)
         case .rvm512x288:
             return CoreMLRVMBackend(variant: .rvm512x288)
         case .visionBalanced:

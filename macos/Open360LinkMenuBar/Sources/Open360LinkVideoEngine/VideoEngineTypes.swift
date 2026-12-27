@@ -86,6 +86,7 @@ public enum WireFormatPreference: String, CaseIterable, Codable, Sendable, Ident
 public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identifiable {
     case rvm960x540
     case hybridRVMVision
+    case hybridRVMVisionFG
     case rvm512x288
     case visionBalanced
     case visionFast
@@ -98,6 +99,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         switch self {
         case .rvm960x540: return "RVM 960×540 (CoreML)"
         case .hybridRVMVision: return "Hybrid RVM × Vision"
+        case .hybridRVMVisionFG: return "Hybrid RVM × Vision-FG"
         case .rvm512x288: return "RVM 512×288 (CoreML)"
         case .visionBalanced: return "Vision Balanced"
         case .visionFast: return "Vision Fast"
@@ -110,6 +112,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         switch self {
         case .rvm960x540: return "RVM-960"
         case .hybridRVMVision: return "Hybrid R×V"
+        case .hybridRVMVisionFG: return "Hybrid R×FG"
         case .rvm512x288: return "RVM-512"
         case .visionBalanced: return "Vision-Bal"
         case .visionFast: return "Vision-Fast"
@@ -123,6 +126,11 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         switch self {
         case .rvm960x540, .hybridRVMVision:
             return ModelLocator.findRVMModel(variant: .rvm960x540) != nil
+        case .hybridRVMVisionFG:
+            if #available(macOS 14.0, *) {
+                return ModelLocator.findRVMModel(variant: .rvm960x540) != nil
+            }
+            return false
         case .rvm512x288:
             return ModelLocator.findRVMModel(variant: .rvm512x288) != nil
         case .visionBalanced, .visionFast, .off:

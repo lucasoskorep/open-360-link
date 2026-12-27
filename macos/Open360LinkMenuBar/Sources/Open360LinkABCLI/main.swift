@@ -355,6 +355,17 @@ func buildEvalConfigs(includeInstance: Bool) -> [EvalConfig] {
         backgroundStyle: .gaussianBlur
     ))
 
+    if includeInstance && MattingEngineChoice.hybridRVMVisionFG.isAvailable {
+        list.append(EvalConfig(
+            name: "Hybrid RVM x Vision-FG + Depth Bokeh",
+            engine: .hybridRVMVisionFG,
+            guided: true,
+            ema: true,
+            spill: true,
+            backgroundStyle: .depthBokeh
+        ))
+    }
+
     if includeInstance && MattingEngineChoice.visionForegroundInstance.isAvailable {
         list.append(EvalConfig(
             name: "Vision ForegroundInstance",

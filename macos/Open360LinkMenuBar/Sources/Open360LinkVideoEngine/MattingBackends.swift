@@ -472,16 +472,24 @@ private struct UncheckedSendable<T>: @unchecked Sendable {
 }
 
 /// Intersects `CoreMLRVMBackend` (`960x540`) fine hair/glasses edges with a dilated
-/// `VisionPersonMattingBackend` (`.balanced`) person gate so disconnected background
-/// objects (e.g., hanging clothing) are suppressed without clipping fine subject fringes.
+/// Vision gate (`VisionPersonMattingBackend` `.balanced` or `VisionForegroundInstanceBackend`)
+/// so disconnected background objects are suppressed while keeping fine subject fringes
+/// (and held objects/headphones in `.foregroundInstance` mode).
 /// Runs Vision concurrently with RVM on a cached N-frame cadence (default: every 2 frames)
 /// to reach 30+ FPS on Apple Silicon.
 public final class HybridRVMVisionBackend: MattingBackend {
-    public let name = "Hybrid R×V"
+    public enum GateMode: Sendable {
+        case personBalanced
+        case foregroundInstance
+    }
+
+    public let gateMode: GateMode
+    public let name: String
     public let visionUpdateInterval: Int
 
     private let rvm: CoreMLRVMBackend
-    private let vision: VisionPersonMattingBackend
+    private let gateBackend: any MattingBackend
+    private let fuseParams: HybridFuseParams
     private let fusionPipeline: MTLComputePipelineState
     private let visionQueue = DispatchQueue(label: "com.open360link.hybrid.vision", qos: .userInteractive)
     private var outputTexture: MTLTexture?
@@ -491,22 +499,33 @@ public final class HybridRVMVisionBackend: MattingBackend {
 
     public init(
         fusionPipeline: MTLComputePipelineState,
+        mode: GateMode = .personBalanced,
         customRVMModelURL: URL? = nil,
         visionUpdateInterval: Int = 2
     ) {
+        self.gateMode = mode
         self.rvm = CoreMLRVMBackend(variant: .rvm960x540, customModelURL: customRVMModelURL)
-        self.vision = VisionPersonMattingBackend(qualityLevel: .balanced)
+        switch mode {
+        case .personBalanced:
+            self.name = "Hybrid R×V"
+            self.gateBackend = VisionPersonMattingBackend(qualityLevel: .balanced)
+            self.fuseParams = .personBalanced
+        case .foregroundInstance:
+            self.name = "Hybrid R×FG"
+            self.gateBackend = VisionForegroundInstanceBackend()
+            self.fuseParams = .foregroundInstance
+        }
         self.fusionPipeline = fusionPipeline
         self.visionUpdateInterval = max(1, visionUpdateInterval)
     }
 
     public var isAvailable: Bool {
-        rvm.isAvailable
+        rvm.isAvailable && gateBackend.isAvailable
     }
 
     public func reset() {
         rvm.reset()
-        vision.reset()
+        gateBackend.reset()
         frameCounter = 0
         cachedVisionTexture = nil
         lastSourceDims = (0, 0)
@@ -536,7 +555,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             let boxPB = UncheckedSendable(value: sourcePixelBuffer)
             let boxQueue = UncheckedSendable(value: commandQueue)
             let boxDevice = UncheckedSendable(value: device)
-            let boxVision = UncheckedSendable(value: vision)
+            let boxGate = UncheckedSendable(value: gateBackend)
             let resultLock = NSLock()
             var visionResult: Result<MTLTexture, Error>?
 
@@ -544,7 +563,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             visionQueue.async {
                 let res: Result<MTLTexture, Error>
                 do {
-                    let vRes = try boxVision.value.computeAlpha(
+                    let vRes = try boxGate.value.computeAlpha(
                         sourcePixelBuffer: boxPB.value,
                         commandQueue: boxQueue.value,
                         device: boxDevice.value
@@ -577,7 +596,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
                 throw rvmError
             }
             guard let resolvedRvmTex = localRvmTex else {
-                throw VideoEngineError.modelInferenceFailed("Hybrid R×V RVM branch produced no texture")
+                throw VideoEngineError.modelInferenceFailed("\(name) RVM branch produced no texture")
             }
 
             resultLock.lock()
@@ -591,7 +610,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             case .failure(let err):
                 throw err
             case .none:
-                throw VideoEngineError.modelInferenceFailed("Hybrid R×V Vision branch produced no result")
+                throw VideoEngineError.modelInferenceFailed("\(name) Vision branch produced no result")
             }
             rvmTex = resolvedRvmTex
         } else {
@@ -601,7 +620,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
                 device: device
             ).texture
             guard let cached = cachedVisionTexture else {
-                throw VideoEngineError.modelInferenceFailed("Hybrid R×V cached Vision texture missing")
+                throw VideoEngineError.modelInferenceFailed("\(name) cached Vision texture missing")
             }
             visionTex = cached
         }
@@ -621,7 +640,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             desc.usage = [.shaderRead, .shaderWrite]
             desc.storageMode = .shared
             guard let created = device.makeTexture(descriptor: desc) else {
-                throw VideoEngineError.textureCreationFailed("Hybrid R×V alpha texture \(w)x\(h)")
+                throw VideoEngineError.textureCreationFailed("\(name) alpha texture \(w)x\(h)")
             }
             outputTexture = created
             outTex = created
@@ -632,12 +651,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
             throw VideoEngineError.metalCommandQueueUnavailable
         }
 
-        var params = HybridFuseParams(
-            dilateRadiusPx: 16,
-            gateLow: 0.10,
-            gateHigh: 0.45,
-            interiorRescue: 0.95
-        )
+        var params = fuseParams
         enc.setComputePipelineState(fusionPipeline)
         enc.setTexture(rvmTex, index: 0)
         enc.setTexture(visionTex, index: 1)

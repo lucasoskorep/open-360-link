@@ -83,6 +83,8 @@ struct HybridFuseParams {
     float gateLow;
     float gateHigh;
     float interiorRescue;
+    float interiorLow;
+    float interiorHigh;
 };
 
 inline float bt709Luma(float3 rgb) {
@@ -805,7 +807,7 @@ kernel void hybridMaskFusion(
 
     float gate = smoothstep(params.gateLow, params.gateHigh, visDilated);
     float fused = rvm * gate;
-    float interior = smoothstep(0.82f, 0.96f, visCenter) * params.interiorRescue;
+    float interior = smoothstep(params.interiorLow, params.interiorHigh, visCenter) * params.interiorRescue;
     fused = max(fused, interior * visCenter);
 
     outAlpha.write(float4(clamp(fused, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);

@@ -583,4 +583,120 @@ final class VideoEngineTests: XCTestCase {
         let vals5 = QualityMetrics.extractSingleChannel(from: alphaTex5)
         XCTAssertTrue(vals5.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame alpha out of [0,1]")
     }
+
+    func testHybridFGMaskFusionKeepsHeldObjectHairAndPartialHeadWhileSuppressingClutter() throws {
+        let pipeline = try makePipeline()
+        let w = 128
+        let h = 128
+
+        var rvmVals = [UInt16](repeating: 0, count: w * h)
+        var visVals = [UInt16](repeating: 0, count: w * h)
+
+        let coreCenter = (x: 40, y: 64)
+        let coreRadius: Float = 16.0
+        let hairPt = (x: 62, y: 64)      // 6px outside Vision-FG core edge (within 16px dilation)
+        let heldObjPt = (x: 40, y: 64)   // held object rescued by Vision-FG (RVM=0, VisFG=0.95)
+        let partialHeadPt = (x: 40, y: 56) // partial head confidence (RVM=0.95, VisFG=0.40)
+        let bgClutterPt = (x: 100, y: 64)  // 44px away from Vision-FG edge (must be suppressed)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let dCore = hypot(Float(x - coreCenter.x), Float(y - coreCenter.y))
+                let dBg = hypot(Float(x - bgClutterPt.x), Float(y - bgClutterPt.y))
+
+                var vis: Float = dCore <= coreRadius ? 1.0 : 0.0
+                var rvm: Float = dCore <= coreRadius ? 0.95 : 0.0
+
+                if x == heldObjPt.x && y == heldObjPt.y {
+                    rvm = 0.0
+                    vis = 0.95
+                } else if x == partialHeadPt.x && y == partialHeadPt.y {
+                    rvm = 0.95
+                    vis = 0.40
+                } else if x == hairPt.x && y == hairPt.y {
+                    rvm = 0.65
+                    vis = 0.0
+                } else if dBg <= 6.0 {
+                    rvm = 1.0
+                    vis = 0.0
+                }
+
+                visVals[i] = Float16(vis).bitPattern
+                rvmVals[i] = Float16(rvm).bitPattern
+            }
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let rvmTex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        let visTex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        rvmVals.withUnsafeBytes {
+            rvmTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2)
+        }
+        visVals.withUnsafeBytes {
+            visTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2)
+        }
+
+        let fusedTex = try pipeline.runHybridMaskFusion(
+            rvmAlpha: rvmTex,
+            visionAlpha: visTex,
+            dilateRadiusPx: 16,
+            gateLow: 0.08,
+            gateHigh: 0.35,
+            interiorRescue: 0.98,
+            interiorLow: 0.55,
+            interiorHigh: 0.85
+        )
+        let fused = QualityMetrics.extractSingleChannel(from: fusedTex)
+
+        let heldObjAlpha = fused[heldObjPt.y * w + heldObjPt.x]
+        let hairAlpha = fused[hairPt.y * w + hairPt.x]
+        let partialHeadAlpha = fused[partialHeadPt.y * w + partialHeadPt.x]
+        let clutterAlpha = fused[bgClutterPt.y * w + bgClutterPt.x]
+
+        XCTAssertGreaterThan(heldObjAlpha, 0.85, "Held object rescued by Vision-FG should stay solid (got \(heldObjAlpha))")
+        XCTAssertGreaterThan(hairAlpha, 0.55, "Hair wisp within 16px of Vision-FG edge should be preserved (got \(hairAlpha))")
+        XCTAssertGreaterThan(partialHeadAlpha, 0.90, "Partial head with VisFG=0.40 should stay solid (got \(partialHeadAlpha))")
+        XCTAssertLessThan(clutterAlpha, 0.05, "Disconnected clutter 44px away should be suppressed (got \(clutterAlpha))")
+    }
+
+    func testHybridFGBackendConcurrentEndToEnd() throws {
+        guard MattingEngineChoice.hybridRVMVisionFG.isAvailable else {
+            throw XCTSkip("Hybrid R×FG unavailable on this macOS / missing RVM 960x540 model")
+        }
+
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let cfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .hybridRVMVisionFG,
+            backgroundStyle: .gaussianBlur,
+            blurIntensity: 0.78,
+            comparisonMode: .processed
+        )
+
+        for idx in 0..<4 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            let out = try pipeline.processPixelBuffer(pb, config: cfg, presentationTime: CMTime(value: Int64(idx), timescale: 30))
+            let alphaTex = try XCTUnwrap(out.alphaTextureA, "Frame \(idx) missing alphaTextureA")
+            XCTAssertNotNil(out.pixelBuffer, "Frame \(idx) missing output pixelBuffer")
+            let vals = QualityMetrics.extractSingleChannel(from: alphaTex)
+            XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Frame \(idx) alpha out of [0,1]")
+        }
+
+        pipeline.resetState()
+        let pb5 = try gen.makeFrame(frameIndex: 4)
+        let out5 = try pipeline.processPixelBuffer(pb5, config: cfg, presentationTime: CMTime(value: 4, timescale: 30))
+        let alphaTex5 = try XCTUnwrap(out5.alphaTextureA, "Post-reset frame missing alphaTextureA")
+        XCTAssertNotNil(out5.pixelBuffer, "Post-reset frame missing output pixelBuffer")
+        let vals5 = QualityMetrics.extractSingleChannel(from: alphaTex5)
+        XCTAssertTrue(vals5.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame alpha out of [0,1]")
+    }
 }
