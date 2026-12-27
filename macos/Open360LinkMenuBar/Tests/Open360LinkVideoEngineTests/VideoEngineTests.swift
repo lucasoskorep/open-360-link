@@ -428,6 +428,7 @@ final class VideoEngineTests: XCTestCase {
     }
 
     func testCompiledCoreMLModelsLoadAndRunEndToEnd() throws {
+        XCTAssertEqual(VideoPipelineConfig.default.primaryMattingEngine, .hybridRVMVisionFG)
         XCTAssertEqual(VideoPipelineConfig.default.backgroundStyle, .depthBokeh)
         XCTAssertEqual(VideoPipelineConfig.default.blurIntensity, 0.72, accuracy: 0.001)
 

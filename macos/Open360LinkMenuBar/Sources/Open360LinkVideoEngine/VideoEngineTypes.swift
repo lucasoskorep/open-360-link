@@ -318,7 +318,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
     public init(
         captureProfile: CaptureProfile = .studio4KTo1080p30,
         wireFormatPreference: WireFormatPreference = .auto2vuy,
-        primaryMattingEngine: MattingEngineChoice = .rvm960x540,
+        primaryMattingEngine: MattingEngineChoice = .hybridRVMVisionFG,
         secondaryMattingEngine: MattingEngineChoice = .off,
         backgroundStyle: BackgroundStyle = .depthBokeh,
         blurIntensity: Float = 0.72,
