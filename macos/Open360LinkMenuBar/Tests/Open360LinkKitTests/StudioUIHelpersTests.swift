@@ -1,4 +1,5 @@
 import XCTest
+import Open360LinkVideoEngine
 @testable import Open360LinkMenuBar
 
 final class StudioUIHelpersTests: XCTestCase {
@@ -29,5 +30,44 @@ final class StudioUIHelpersTests: XCTestCase {
         XCTAssertNil(bridge.onInstallVirtualCamera)
         XCTAssertNil(bridge.onSetVirtualCameraEnabled)
         XCTAssertNil(bridge.onRefreshVirtualCameraStatus)
+    }
+
+    func testStudioPresetStoreRoundtrip() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("open360-preset-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = StudioPresetStore(
+            configDirectory: tmp.appendingPathComponent("cfg"),
+            assetsDirectory: tmp.appendingPathComponent("assets")
+        )
+
+        var cfg = VideoPipelineConfig.default
+        cfg.blurIntensity = 0.88
+        cfg.sharpenAmount = 0.42
+        store.saveConfig(cfg)
+        let loaded = try XCTUnwrap(store.loadConfig())
+        XCTAssertEqual(loaded.blurIntensity, 0.88, accuracy: 0.001)
+        XCTAssertEqual(loaded.sharpenAmount, 0.42, accuracy: 0.001)
+
+        let saved = store.savePreset(name: "Podcast Warm", config: cfg)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved[0].name, "Podcast Warm")
+        let reloaded = store.loadPresets()
+        XCTAssertEqual(reloaded.count, 1)
+
+        let afterDelete = store.deletePreset(id: saved[0].id)
+        XCTAssertTrue(afterDelete.isEmpty)
+    }
+
+    func testGeneratedStarterCubeLUTsParseCleanly() throws {
+        let store = StudioPresetStore()
+        let luts = store.discoverLUTs()
+        guard !luts.isEmpty else {
+            throw XCTSkip("Starter LUTs not generated in ~/Pictures/Open360Link-Assets/LUTs/")
+        }
+        for url in luts {
+            let parsed = try CubeLUTLoader.loadFile(at: url)
+            XCTAssertGreaterThanOrEqual(parsed.size, 8, "Unexpected LUT size for \(url.lastPathComponent)")
+        }
     }
 }

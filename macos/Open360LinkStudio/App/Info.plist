@@ -32,5 +32,16 @@
 	<string>Open 360 Link Studio captures from your connected Insta360 Link camera to run real-time Metal/CoreML processing and output to the virtual camera.</string>
 	<key>NSSystemExtensionUsageDescription</key>
 	<string>Open 360 Link Studio installs its CoreMediaIO virtual camera extension so Zoom, Meet, Teams, FaceTime, and OBS can use your processed studio feed.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.anthonyumeh.Open360LinkStudio</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>open360link</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

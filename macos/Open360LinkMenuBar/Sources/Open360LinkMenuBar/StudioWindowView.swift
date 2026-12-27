@@ -485,6 +485,56 @@ public struct StudioWindowView: View {
                         }
                         .disabled(!MattingEngineChoice.visionForegroundInstance.isAvailable)
                     }
+
+                    Divider().background(Color.white.opacity(0.08))
+
+                    HStack(spacing: 6) {
+                        TextField("Save current tuning…", text: $studioVM.newPresetName)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .onSubmit {
+                                studioVM.saveCurrentPreset()
+                            }
+                        Button("+ Save") {
+                            studioVM.saveCurrentPreset()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(studioVM.newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !studioVM.customPresets.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 95), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(studioVM.customPresets) { preset in
+                                HStack(spacing: 3) {
+                                    Button {
+                                        studioVM.applyCustomPreset(preset)
+                                    } label: {
+                                        Text(preset.name)
+                                            .font(.caption2.weight(.medium))
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button {
+                                        studioVM.deleteCustomPreset(preset)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8, weight: .bold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Delete preset")
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.08), in: Capsule())
+                                .contextMenu {
+                                    Button("Apply \(preset.name)") { studioVM.applyCustomPreset(preset) }
+                                    Button("Delete \(preset.name)", role: .destructive) { studioVM.deleteCustomPreset(preset) }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 sidebarSection("Capture") {
@@ -566,6 +616,50 @@ public struct StudioWindowView: View {
 
                     if currentTag == .gaussianBlur || currentTag == .depthBokeh {
                         studioSlider("Blur Intensity", value: $studioVM.config.blurIntensity, in: 0...1, format: "%.0f%%", scale: 100)
+                    }
+
+                    if !studioVM.discoveredBackgrounds.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Studio Backdrops")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    studioVM.refreshAssets()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Refresh ~/Pictures/Open360Link-Assets")
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(studioVM.discoveredBackgrounds, id: \.self) { url in
+                                        let label = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: " ")
+                                        let isSelected: Bool = {
+                                            switch studioVM.config.backgroundStyle {
+                                            case .customImage(let cur), .customVideo(let cur):
+                                                return cur == url
+                                            default:
+                                                return false
+                                            }
+                                        }()
+                                        Button(label) {
+                                            if StudioPresetStore.isVideoURL(url) {
+                                                studioVM.config.backgroundStyle = .customVideo(url)
+                                            } else {
+                                                studioVM.config.backgroundStyle = .customImage(url)
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .tint(isSelected ? brandGreen : nil)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -664,6 +758,33 @@ public struct StudioWindowView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    }
+
+                    if !studioVM.discoveredLUTs.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Starter / Folder LUTs")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(studioVM.discoveredLUTs, id: \.self) { url in
+                                        let label = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "_", with: " ")
+                                        let active: Bool = {
+                                            if case .custom(let cur) = studioVM.config.lutChoice {
+                                                return cur == url
+                                            }
+                                            return false
+                                        }()
+                                        Button(label) {
+                                            studioVM.config.lutChoice = .custom(url)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .tint(active ? brandGreen : nil)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

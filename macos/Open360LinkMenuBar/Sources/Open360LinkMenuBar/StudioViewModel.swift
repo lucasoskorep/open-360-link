@@ -45,8 +45,13 @@ public final class StudioViewModel: ObservableObject {
     @Published public var config: VideoPipelineConfig = .default {
         didSet {
             runtime.withLock { $0.config = config }
+            scheduleConfigSave()
         }
     }
+    @Published public var customPresets: [StudioCustomPreset] = []
+    @Published public var discoveredLUTs: [URL] = []
+    @Published public var discoveredBackgrounds: [URL] = []
+    @Published public var newPresetName: String = ""
     @Published public var telemetry: FrameTelemetry = .init()
     @Published public var isRunning: Bool = false
     @Published public var isRecording: Bool = false
@@ -63,6 +68,7 @@ public final class StudioViewModel: ObservableObject {
     public let frameBuffer = PreviewFrameBuffer()
 
     private let captureEngine = CaptureSessionEngine()
+    private let presetStore = StudioPresetStore()
     private let processingQueue = DispatchQueue(label: "com.open360link.studio.processing", qos: .userInteractive)
     private let runtime = StudioRuntimeState()
     private var pipeline: MetalVideoPipeline?
@@ -70,8 +76,15 @@ public final class StudioViewModel: ObservableObject {
     private var syntheticFrameIndex: Int = 0
     private var cancellables: Set<AnyCancellable> = []
     private var statusTask: Task<Void, Never>?
+    private var configSaveTask: Task<Void, Never>?
 
     public init() {
+        if let saved = presetStore.loadConfig() {
+            self.config = saved
+        }
+        self.customPresets = presetStore.loadPresets()
+        self.discoveredLUTs = presetStore.discoverLUTs()
+        self.discoveredBackgrounds = presetStore.discoverBackgrounds()
         runtime.withLock { $0.config = config }
         refreshDevices()
 
@@ -95,6 +108,48 @@ public final class StudioViewModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    public func refreshAssets() {
+        discoveredLUTs = presetStore.discoverLUTs()
+        discoveredBackgrounds = presetStore.discoverBackgrounds()
+        showStatus("Refreshed \(discoveredLUTs.count) LUTs & \(discoveredBackgrounds.count) backdrops")
+    }
+
+    public func saveCurrentPreset(name: String? = nil) {
+        let targetName = (name ?? newPresetName).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else {
+            showStatus("Enter a preset name first")
+            return
+        }
+        customPresets = presetStore.savePreset(name: targetName, config: config)
+        newPresetName = ""
+        showStatus("Saved preset: \(targetName)")
+    }
+
+    public func applyCustomPreset(_ preset: StudioCustomPreset) {
+        let profileChanged = config.captureProfile != preset.config.captureProfile
+            || config.wireFormatPreference != preset.config.wireFormatPreference
+        config = preset.config
+        if profileChanged {
+            restartCaptureIfRunning()
+        }
+        showStatus("Applied preset: \(preset.name)")
+    }
+
+    public func deleteCustomPreset(_ preset: StudioCustomPreset) {
+        customPresets = presetStore.deletePreset(id: preset.id)
+        showStatus("Deleted preset: \(preset.name)")
+    }
+
+    private func scheduleConfigSave() {
+        let snapshot = config
+        configSaveTask?.cancel()
+        configSaveTask = Task { [presetStore] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            presetStore.saveConfig(snapshot)
+        }
     }
 
     public func refreshDevices() {
