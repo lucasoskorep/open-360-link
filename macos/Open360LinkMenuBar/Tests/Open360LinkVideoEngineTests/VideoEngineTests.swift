@@ -700,4 +700,168 @@ final class VideoEngineTests: XCTestCase {
         let vals5 = QualityMetrics.extractSingleChannel(from: alphaTex5)
         XCTAssertTrue(vals5.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame alpha out of [0,1]")
     }
+
+    // MARK: - 60 FPS GPU tensor prep, half-res bokeh/blur & async Hybrid 512xFG
+
+    func testGPUTensorPackMatchesExpectedNCHWFloat32() throws {
+        let pipeline = try makePipeline()
+        let w = 4
+        let h = 2
+        var rgba = [UInt16](repeating: 0, count: w * h * 4)
+        var expectedR = [Float]()
+        var expectedG = [Float]()
+        var expectedB = [Float]()
+        let oneF16 = Float16(1.0).bitPattern
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let r = Float(x) / Float(w - 1)
+                let g = Float(y) / Float(h - 1)
+                let b = Float(i) / Float(w * h - 1)
+                rgba[i * 4] = Float16(r).bitPattern
+                rgba[i * 4 + 1] = Float16(g).bitPattern
+                rgba[i * 4 + 2] = Float16(b).bitPattern
+                rgba[i * 4 + 3] = oneF16
+                expectedR.append(r)
+                expectedG.append(g)
+                expectedB.append(b)
+            }
+        }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        let tex = try XCTUnwrap(pipeline.device.makeTexture(descriptor: desc))
+        rgba.withUnsafeBytes {
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 8)
+        }
+
+        let packed = try pipeline.runRGBAToNCHWFloat32(source: tex, width: w, height: h)
+        let plane = w * h
+        XCTAssertEqual(packed.count, plane * 3)
+        for i in 0..<plane {
+            XCTAssertEqual(packed[i], expectedR[i], accuracy: 0.002, "R mismatch at \(i)")
+            XCTAssertEqual(packed[plane + i], expectedG[i], accuracy: 0.002, "G mismatch at \(i)")
+            XCTAssertEqual(packed[plane * 2 + i], expectedB[i], accuracy: 0.002, "B mismatch at \(i)")
+        }
+    }
+
+    func testHalfResBokehAndBypassedPassesHaveNoForegroundBleedAndValidOutput() throws {
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 1280, height: 720)
+        let pb = try gen.makeFrame(frameIndex: 0)
+
+        // Disabled-pass bypass (.off + no denoise/skin/sharpen/LUT + .processed)
+        let bypassCfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .off,
+            backgroundStyle: .none,
+            lowLightDenoiseEnabled: false,
+            skinRetouchEnabled: false,
+            sharpenAmount: 0,
+            lutChoice: .none,
+            comparisonMode: .processed
+        )
+        let bypassOut = try pipeline.processPixelBuffer(pb, config: bypassCfg, presentationTime: .zero)
+        XCTAssertNotNil(bypassOut.pixelBuffer)
+        let rawRGB = QualityMetrics.extractRGB(from: bypassOut.rawTexture)
+        let bypassRGB = QualityMetrics.extractRGB(from: bypassOut.texture)
+        XCTAssertEqual(rawRGB.count, bypassRGB.count)
+        XCTAssertEqual(bypassRGB[0], rawRGB[0], accuracy: 0.001)
+        XCTAssertEqual(bypassRGB[bypassRGB.count / 2], rawRGB[rawRGB.count / 2], accuracy: 0.001)
+
+        // Half-res Depth Bokeh + Fast Guided Filter + bypassed IQ/LUT/AB
+        let bokehCfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .visionFast,
+            backgroundStyle: .depthBokeh,
+            blurIntensity: 0.78,
+            guidedFilterEnabled: true,
+            temporalEMAEnabled: true,
+            spillRemovalEnabled: true,
+            lowLightDenoiseEnabled: false,
+            skinRetouchEnabled: false,
+            sharpenAmount: 0,
+            lutChoice: .none,
+            comparisonMode: .processed
+        )
+        let bokehOut = try pipeline.processPixelBuffer(pb, config: bokehCfg, presentationTime: CMTime(value: 1, timescale: 60))
+        XCTAssertNotNil(bokehOut.pixelBuffer)
+        let bokehAlpha = try XCTUnwrap(bokehOut.alphaTextureA)
+        XCTAssertEqual(bokehAlpha.storageMode, .shared)
+        let bokehRGB = QualityMetrics.extractRGB(from: bokehOut.texture)
+        XCTAssertTrue(bokehRGB.prefix(4096).allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+
+        // Half-res Gaussian Blur (maskedDownsample2x) + Fast Guided Filter
+        let blurCfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .visionFast,
+            backgroundStyle: .gaussianBlur,
+            blurIntensity: 0.78,
+            guidedFilterEnabled: true,
+            temporalEMAEnabled: false,
+            spillRemovalEnabled: false,
+            lowLightDenoiseEnabled: false,
+            skinRetouchEnabled: false,
+            sharpenAmount: 0,
+            lutChoice: .none,
+            comparisonMode: .processed
+        )
+        let blurOut = try pipeline.processPixelBuffer(pb, config: blurCfg, presentationTime: CMTime(value: 2, timescale: 60))
+        XCTAssertNotNil(blurOut.pixelBuffer)
+        let blurRGB = QualityMetrics.extractRGB(from: blurOut.texture)
+        XCTAssertTrue(blurRGB.prefix(4096).allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+        let blurAlpha = try XCTUnwrap(blurOut.alphaTextureA)
+        XCTAssertEqual(blurAlpha.storageMode, .shared)
+        let alphaVals = QualityMetrics.extractSingleChannel(from: blurAlpha)
+        let bleed = QualityMetrics.backgroundColorBleed(
+            blurredRGB: blurRGB,
+            cleanBackgroundRGB: rawRGB,
+            alphaMask: alphaVals,
+            width: 1280,
+            height: 720,
+            ringRadius: 8
+        )
+        XCTAssertLessThan(bleed, 0.20, "Half-res masked blur should keep background bleed bounded (got \(bleed))")
+    }
+
+    func testHybrid512FGAsyncPipelineEndToEnd() throws {
+        guard MattingEngineChoice.hybridRVM512VisionFG.isAvailable else {
+            throw XCTSkip("Hybrid 512×FG unavailable on this macOS / missing RVM 512x288 model")
+        }
+
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 1280, height: 720)
+        let cfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .hybridRVM512VisionFG,
+            backgroundStyle: .depthBokeh,
+            blurIntensity: 0.78,
+            guidedFilterEnabled: true,
+            temporalEMAEnabled: true,
+            spillRemovalEnabled: true,
+            comparisonMode: .processed
+        )
+
+        for idx in 0..<6 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            let out = try pipeline.processPixelBuffer(pb, config: cfg, presentationTime: CMTime(value: Int64(idx), timescale: 60))
+            let alphaTex = try XCTUnwrap(out.alphaTextureA, "Frame \(idx) missing alphaTextureA")
+            XCTAssertNotNil(out.pixelBuffer, "Frame \(idx) missing output pixelBuffer")
+            XCTAssertEqual(alphaTex.storageMode, .shared)
+            let vals = QualityMetrics.extractSingleChannel(from: alphaTex)
+            XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Frame \(idx) alpha out of [0,1]")
+        }
+
+        pipeline.resetState()
+        for idx in 6..<8 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            let out = try pipeline.processPixelBuffer(pb, config: cfg, presentationTime: CMTime(value: Int64(idx), timescale: 60))
+            let alphaTex = try XCTUnwrap(out.alphaTextureA, "Post-reset frame \(idx) missing alphaTextureA")
+            XCTAssertNotNil(out.pixelBuffer, "Post-reset frame \(idx) missing output pixelBuffer")
+            let vals = QualityMetrics.extractSingleChannel(from: alphaTex)
+            XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame \(idx) alpha out of [0,1]")
+        }
+    }
 }

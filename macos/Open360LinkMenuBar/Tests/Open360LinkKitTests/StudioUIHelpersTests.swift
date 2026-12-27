@@ -47,6 +47,12 @@ final class StudioUIHelpersTests: XCTestCase {
         XCTAssertEqual(decodedFG, .hybridRVMVisionFG)
         XCTAssertEqual(decodedFG.displayName, "Hybrid RVM × Vision-FG")
         XCTAssertEqual(decodedFG.shortName, "Hybrid R×FG")
+
+        let encoded512FG = try JSONEncoder().encode(MattingEngineChoice.hybridRVM512VisionFG)
+        let decoded512FG = try JSONDecoder().decode(MattingEngineChoice.self, from: encoded512FG)
+        XCTAssertEqual(decoded512FG, .hybridRVM512VisionFG)
+        XCTAssertEqual(decoded512FG.displayName, "Hybrid RVM-512 × Vision-FG (60fps)")
+        XCTAssertEqual(decoded512FG.shortName, "Hybrid 512×FG")
     }
 
     func testStudioPresetStoreRoundtrip() throws {

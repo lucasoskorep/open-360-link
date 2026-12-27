@@ -87,6 +87,11 @@ struct HybridFuseParams {
     float interiorHigh;
 };
 
+struct TensorPackParams {
+    uint width;
+    uint height;
+};
+
 inline float bt709Luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -179,6 +184,77 @@ kernel void rgbaToBGRAOutput(
     if (gid.x >= w || gid.y >= h) return;
     float4 c = clamp(srcTex.read(gid), 0.0f, 1.0f);
     outTex.write(float4(c.rgb, 1.0f), gid);
+}
+
+// Pack bilinearly-sampled RGBA texture into contiguous planar NCHW Float32 [0..1]
+kernel void rgbaTexToNCHWFloat32(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    device float* dstNCHW [[buffer(0)]],
+    constant TensorPackParams& params [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= params.width || gid.y >= params.height) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(params.width, params.height);
+    float3 rgb = clamp(srcTex.sample(linearClampSampler, uv).rgb, 0.0f, 1.0f);
+    uint plane = params.width * params.height;
+    uint idx = gid.y * params.width + gid.x;
+    dstNCHW[idx] = rgb.r;
+    dstNCHW[plane + idx] = rgb.g;
+    dstNCHW[2u * plane + idx] = rgb.b;
+}
+
+// GPU bilinear downscale into IOSurface BGRA CVPixelBuffer (e.g. 640x360 Vision-FG staging)
+kernel void rgbaToBGRADownscale(
+    texture2d<float, access::sample> srcTex [[texture(0)]],
+    texture2d<float, access::write> outTex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float3 rgb = clamp(srcTex.sample(linearClampSampler, uv).rgb, 0.0f, 1.0f);
+    outTex.write(float4(rgb, 1.0f), gid);
+}
+
+// Background-only 2x downsample for zero-bleed half-res Gaussian blur
+kernel void maskedDownsample2x(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::read> alphaTex [[texture(1)]],
+    texture2d<float, access::write> outRGB [[texture(2)]],
+    texture2d<float, access::write> outAlpha [[texture(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint outW = outRGB.get_width();
+    uint outH = outRGB.get_height();
+    if (gid.x >= outW || gid.y >= outH) return;
+    uint srcW = srcTex.get_width();
+    uint srcH = srcTex.get_height();
+    uint2 base = gid * 2u;
+
+    float3 bgSum = float3(0.0f);
+    float bgW = 0.0f;
+    float maxAlpha = 0.0f;
+    float3 fallbackSum = float3(0.0f);
+
+    for (uint dy = 0; dy < 2; ++dy) {
+        uint sy = min(base.y + dy, srcH - 1u);
+        for (uint dx = 0; dx < 2; ++dx) {
+            uint sx = min(base.x + dx, srcW - 1u);
+            float3 c = srcTex.read(uint2(sx, sy)).rgb;
+            float a = clamp(alphaTex.read(uint2(sx, sy)).r, 0.0f, 1.0f);
+            float wBg = 1.0f - a;
+            bgSum += c * wBg;
+            bgW += wBg;
+            maxAlpha = max(maxAlpha, a);
+            fallbackSum += c;
+        }
+    }
+
+    float3 outC = (bgW > 1e-4f) ? (bgSum / bgW) : (fallbackSum * 0.25f);
+    float outA = (bgW > 1e-4f) ? (1.0f - bgW * 0.25f) : maxAlpha;
+    outRGB.write(float4(clamp(outC, 0.0f, 1.0f), 1.0f), gid);
+    outAlpha.write(float4(clamp(outA, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +453,21 @@ kernel void depthAwareOpticalBokeh(
     float2 res = float2(w, h);
     float2 uv = (float2(gid) + 0.5f) / res;
 
+    // Safe deep-foreground early-out: skip bokeh taps on solid interior pixels
+    // without risking bilinear fringe bleed at the subject boundary.
+    float2 texel = 1.0f / res;
+    float aC = clamp(alphaTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    if (aC >= 0.99f) {
+        float aL = clamp(alphaTex.sample(linearClampSampler, uv - float2(texel.x, 0.0f)).r, 0.0f, 1.0f);
+        float aR = clamp(alphaTex.sample(linearClampSampler, uv + float2(texel.x, 0.0f)).r, 0.0f, 1.0f);
+        float aU = clamp(alphaTex.sample(linearClampSampler, uv - float2(0.0f, texel.y)).r, 0.0f, 1.0f);
+        float aD = clamp(alphaTex.sample(linearClampSampler, uv + float2(0.0f, texel.y)).r, 0.0f, 1.0f);
+        if (min(min(aL, aR), min(aU, aD)) >= 0.99f) {
+            outTex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+            return;
+        }
+    }
+
     float depthBlurFactor = 1.0f;
     if (params.hasDepth > 0.5f) {
         float d = clamp(depthTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
@@ -400,7 +491,9 @@ kernel void depthAwareOpticalBokeh(
         float fi = (float(i) + 0.5f) / float(count);
         float r = sqrt(fi) * discRadius;
         float theta = float(i) * goldenAngle;
-        float2 offset = float2(cos(theta), sin(theta)) * r;
+        float cosT;
+        float sinT = sincos(theta, cosT);
+        float2 offset = float2(cosT, sinT) * r;
         float2 sampleUV = clamp((float2(gid) + 0.5f + offset) / res, float2(0.0f), float2(1.0f));
 
         float a = clamp(alphaTex.sample(linearClampSampler, sampleUV).r, 0.0f, 1.0f);
@@ -432,7 +525,7 @@ kernel void depthAwareOpticalBokeh(
 
 kernel void compositeBackdrop(
     texture2d<float, access::read> fgTex [[texture(0)]],
-    texture2d<float, access::read> bgTex [[texture(1)]],
+    texture2d<float, access::sample> bgTex [[texture(1)]],
     texture2d<float, access::read> alphaTex [[texture(2)]],
     texture2d<float, access::write> outTex [[texture(3)]],
     constant CompositeParams& params [[buffer(0)]],
@@ -448,7 +541,8 @@ kernel void compositeBackdrop(
         return;
     }
 
-    float3 bg = bgTex.read(gid).rgb;
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float3 bg = bgTex.sample(linearClampSampler, uv).rgb;
     float alpha = clamp(alphaTex.read(gid).r, 0.0f, 1.0f);
 
     if (params.rimLightStrength > 0.001f && alpha > 0.1f && alpha < 0.6f) {

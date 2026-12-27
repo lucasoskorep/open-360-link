@@ -87,6 +87,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
     case rvm960x540
     case hybridRVMVision
     case hybridRVMVisionFG
+    case hybridRVM512VisionFG
     case rvm512x288
     case visionBalanced
     case visionFast
@@ -100,6 +101,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         case .rvm960x540: return "RVM 960×540 (CoreML)"
         case .hybridRVMVision: return "Hybrid RVM × Vision"
         case .hybridRVMVisionFG: return "Hybrid RVM × Vision-FG"
+        case .hybridRVM512VisionFG: return "Hybrid RVM-512 × Vision-FG (60fps)"
         case .rvm512x288: return "RVM 512×288 (CoreML)"
         case .visionBalanced: return "Vision Balanced"
         case .visionFast: return "Vision Fast"
@@ -113,6 +115,7 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         case .rvm960x540: return "RVM-960"
         case .hybridRVMVision: return "Hybrid R×V"
         case .hybridRVMVisionFG: return "Hybrid R×FG"
+        case .hybridRVM512VisionFG: return "Hybrid 512×FG"
         case .rvm512x288: return "RVM-512"
         case .visionBalanced: return "Vision-Bal"
         case .visionFast: return "Vision-Fast"
@@ -129,6 +132,11 @@ public enum MattingEngineChoice: String, CaseIterable, Codable, Sendable, Identi
         case .hybridRVMVisionFG:
             if #available(macOS 14.0, *) {
                 return ModelLocator.findRVMModel(variant: .rvm960x540) != nil
+            }
+            return false
+        case .hybridRVM512VisionFG:
+            if #available(macOS 14.0, *) {
+                return ModelLocator.findRVMModel(variant: .rvm512x288) != nil
             }
             return false
         case .rvm512x288:
@@ -316,7 +324,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
     public static let `default` = VideoPipelineConfig()
 
     public init(
-        captureProfile: CaptureProfile = .studio4KTo1080p30,
+        captureProfile: CaptureProfile = .smooth1080p60,
         wireFormatPreference: WireFormatPreference = .auto2vuy,
         primaryMattingEngine: MattingEngineChoice = .hybridRVMVisionFG,
         secondaryMattingEngine: MattingEngineChoice = .off,

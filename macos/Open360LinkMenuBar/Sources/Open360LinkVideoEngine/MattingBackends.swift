@@ -46,6 +46,9 @@ public final class CoreMLRVMBackend: MattingBackend {
     private var reusableSrcArray: MLMultiArray?
     private var reusableRGBBytes: [UInt8] = []
     private var reusablePlanarBytes: [UInt8] = []
+    private var gpuSrcMetalBuffer: MTLBuffer?
+    private var gpuSrcArray: MLMultiArray?
+    private var reusableAlphaF16: [UInt16] = []
 
     public init(variant: MattingEngineChoice, customModelURL: URL? = nil) {
         self.variant = variant
@@ -164,6 +167,50 @@ public final class CoreMLRVMBackend: MattingBackend {
         lower.count == 3 && lower.hasPrefix("r") && lower.hasSuffix("o") && lower.dropFirst().first?.isNumber == true
     }
 
+    /// Allocates/reuses a shared `MTLBuffer` backed by an `MLMultiArray` for zero-copy GPU tensor packing.
+    /// Returns `nil` when the loaded model expects an image buffer, NHWC layout, or non-Float32 dtype.
+    public func prepareGPUBuffer(device: MTLDevice) throws -> (buffer: MTLBuffer, width: Int, height: Int)? {
+        _ = try ensureLoaded()
+        guard !srcIsImage && !srcIsNHWC && srcDataType == .float32 else { return nil }
+        let w = inputWidth
+        let h = inputHeight
+        let plane = w * h
+        let byteCount = 3 * plane * MemoryLayout<Float>.stride
+        let buf: MTLBuffer
+        if let existing = gpuSrcMetalBuffer, existing.length == byteCount {
+            buf = existing
+        } else {
+            guard let created = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+                throw VideoEngineError.textureCreationFailed("RVM GPU src buffer \(w)x\(h)")
+            }
+            gpuSrcMetalBuffer = created
+            gpuSrcArray = try MLMultiArray(
+                dataPointer: created.contents(),
+                shape: [1, 3, NSNumber(value: h), NSNumber(value: w)],
+                dataType: .float32,
+                strides: [NSNumber(value: 3 * plane), NSNumber(value: plane), NSNumber(value: w), 1],
+                deallocator: { _ in _ = created }
+            )
+            buf = created
+        }
+        return (buf, w, h)
+    }
+
+    public func computeAlphaFromPreparedGPUInput(device: MTLDevice) throws -> (texture: MTLTexture, elapsedMs: Double) {
+        let start = CFAbsoluteTimeGetCurrent()
+        let loaded = try ensureLoaded()
+
+        if lastFrameSize != (inputWidth, inputHeight) {
+            recurrentState.removeAll(keepingCapacity: false)
+            lastFrameSize = (inputWidth, inputHeight)
+        }
+
+        guard let arr = gpuSrcArray else {
+            throw VideoEngineError.modelInferenceFailed("\(name) GPU input buffer not prepared")
+        }
+        return try runPrediction(loaded: loaded, srcFeature: MLFeatureValue(multiArray: arr), device: device, start: start)
+    }
+
     public func computeAlpha(
         sourcePixelBuffer: CVPixelBuffer,
         commandQueue: MTLCommandQueue,
@@ -177,19 +224,29 @@ public final class CoreMLRVMBackend: MattingBackend {
             lastFrameSize = (inputWidth, inputHeight)
         }
 
-        var featureDict: [String: Any] = [:]
-
+        let srcFeature: MLFeatureValue
         if srcIsImage {
             let resized = try PixelBufferConvert.resizeToBGRA(
                 sourcePixelBuffer,
                 width: inputWidth,
                 height: inputHeight
             )
-            featureDict[srcInputName] = MLFeatureValue(pixelBuffer: resized)
+            srcFeature = MLFeatureValue(pixelBuffer: resized)
         } else {
             let srcArr = try fillSrcMultiArray(from: sourcePixelBuffer)
-            featureDict[srcInputName] = MLFeatureValue(multiArray: srcArr)
+            srcFeature = MLFeatureValue(multiArray: srcArr)
         }
+
+        return try runPrediction(loaded: loaded, srcFeature: srcFeature, device: device, start: start)
+    }
+
+    private func runPrediction(
+        loaded: MLModel,
+        srcFeature: MLFeatureValue,
+        device: MTLDevice,
+        start: CFAbsoluteTime
+    ) throws -> (texture: MTLTexture, elapsedMs: Double) {
+        var featureDict: [String: Any] = [srcInputName: srcFeature]
 
         // Populate recurrent states
         for (inName, _) in recurrentPairs {
@@ -417,7 +474,9 @@ public final class CoreMLRVMBackend: MattingBackend {
         }
 
         let tex = try ensureOutputTexture(width: w, height: h, pixelFormat: .r16Float, device: device)
-        var outF16 = [UInt16](repeating: 0, count: w * h)
+        if reusableAlphaF16.count != w * h {
+            reusableAlphaF16 = [UInt16](repeating: 0, count: w * h)
+        }
 
         switch arr.dataType {
         case .float16:
@@ -426,17 +485,36 @@ public final class CoreMLRVMBackend: MattingBackend {
                 let dstRow = y * w
                 let srcRow = y * strideY
                 for x in 0..<w {
-                    outF16[dstRow + x] = src[srcRow + x * strideX]
+                    reusableAlphaF16[dstRow + x] = src[srcRow + x * strideX]
                 }
             }
         case .float32:
-            let src = arr.dataPointer.assumingMemoryBound(to: Float.self)
-            for y in 0..<h {
-                let dstRow = y * w
-                let srcRow = y * strideY
-                for x in 0..<w {
-                    let v = max(0, min(1, src[srcRow + x * strideX]))
-                    outF16[dstRow + x] = Float16(v).bitPattern
+            if strideX == 1 {
+                let srcRaw = arr.dataPointer
+                reusableAlphaF16.withUnsafeMutableBufferPointer { dstBuf in
+                    var srcImg = vImage_Buffer(
+                        data: srcRaw,
+                        height: vImagePixelCount(h),
+                        width: vImagePixelCount(w),
+                        rowBytes: strideY * MemoryLayout<Float>.stride
+                    )
+                    var dstImg = vImage_Buffer(
+                        data: dstBuf.baseAddress!,
+                        height: vImagePixelCount(h),
+                        width: vImagePixelCount(w),
+                        rowBytes: w * MemoryLayout<UInt16>.stride
+                    )
+                    vImageConvert_PlanarFtoPlanar16F(&srcImg, &dstImg, vImage_Flags(kvImageNoFlags))
+                }
+            } else {
+                let src = arr.dataPointer.assumingMemoryBound(to: Float.self)
+                for y in 0..<h {
+                    let dstRow = y * w
+                    let srcRow = y * strideY
+                    for x in 0..<w {
+                        let v = max(0, min(1, src[srcRow + x * strideX]))
+                        reusableAlphaF16[dstRow + x] = Float16(v).bitPattern
+                    }
                 }
             }
         case .double:
@@ -446,14 +524,14 @@ public final class CoreMLRVMBackend: MattingBackend {
                 let srcRow = y * strideY
                 for x in 0..<w {
                     let v = Float(max(0, min(1, src[srcRow + x * strideX])))
-                    outF16[dstRow + x] = Float16(v).bitPattern
+                    reusableAlphaF16[dstRow + x] = Float16(v).bitPattern
                 }
             }
         default:
             throw VideoEngineError.modelInferenceFailed("Unsupported alpha tensor dtype \(arr.dataType.rawValue)")
         }
 
-        outF16.withUnsafeBytes { buf in
+        reusableAlphaF16.withUnsafeBytes { buf in
             tex.replace(
                 region: MTLRegionMake2D(0, 0, w, h),
                 mipmapLevel: 0,
@@ -471,19 +549,28 @@ private struct UncheckedSendable<T>: @unchecked Sendable {
     let value: T
 }
 
-/// Intersects `CoreMLRVMBackend` (`960x540`) fine hair/glasses edges with a dilated
+/// Intersects `CoreMLRVMBackend` (`960x540` or `512x288`) fine hair/glasses edges with a dilated
 /// Vision gate (`VisionPersonMattingBackend` `.balanced` or `VisionForegroundInstanceBackend`)
 /// so disconnected background objects are suppressed while keeping fine subject fringes
 /// (and held objects/headphones in `.foregroundInstance` mode).
-/// Runs Vision concurrently with RVM on a cached N-frame cadence (default: every 2 frames)
-/// to reach 30+ FPS on Apple Silicon.
+/// Frame 0 runs Vision synchronously alongside RVM; subsequent frames dispatch Vision on a
+/// non-blocking background worker fed with a GPU-downscaled `640x360` BGRA staging buffer.
 public final class HybridRVMVisionBackend: MattingBackend {
     public enum GateMode: Sendable {
         case personBalanced
         case foregroundInstance
     }
 
+    struct HybridPrePassPlan {
+        let rvmBuffer: MTLBuffer
+        let rvmWidth: Int
+        let rvmHeight: Int
+        let visionStagingPB: CVPixelBuffer?
+        let visionIsInitialSync: Bool
+    }
+
     public let gateMode: GateMode
+    public let rvmVariant: MattingEngineChoice
     public let name: String
     public let visionUpdateInterval: Int
 
@@ -492,28 +579,40 @@ public final class HybridRVMVisionBackend: MattingBackend {
     private let fuseParams: HybridFuseParams
     private let fusionPipeline: MTLComputePipelineState
     private let visionQueue = DispatchQueue(label: "com.open360link.hybrid.vision", qos: .userInteractive)
+    private let stateLock = NSLock()
     private var outputTexture: MTLTexture?
-    private var cachedVisionTexture: MTLTexture?
+    private var latestVisionTexture: MTLTexture?
+    private var visionBusy: Bool = false
+    private var visionStagingPB: CVPixelBuffer?
+    private let visionStagingWidth = 640
+    private let visionStagingHeight = 360
     private var frameCounter: Int = 0
     private var lastSourceDims: (Int, Int) = (0, 0)
 
     public init(
         fusionPipeline: MTLComputePipelineState,
         mode: GateMode = .personBalanced,
+        rvmVariant: MattingEngineChoice = .rvm960x540,
         customRVMModelURL: URL? = nil,
         visionUpdateInterval: Int = 2
     ) {
         self.gateMode = mode
-        self.rvm = CoreMLRVMBackend(variant: .rvm960x540, customModelURL: customRVMModelURL)
+        self.rvmVariant = rvmVariant
+        self.rvm = CoreMLRVMBackend(variant: rvmVariant, customModelURL: customRVMModelURL)
         switch mode {
         case .personBalanced:
             self.name = "Hybrid R×V"
             self.gateBackend = VisionPersonMattingBackend(qualityLevel: .balanced)
             self.fuseParams = .personBalanced
         case .foregroundInstance:
-            self.name = "Hybrid R×FG"
+            if rvmVariant == .rvm512x288 {
+                self.name = "Hybrid 512×FG"
+                self.fuseParams = .foregroundInstance512
+            } else {
+                self.name = "Hybrid R×FG"
+                self.fuseParams = .foregroundInstance
+            }
             self.gateBackend = VisionForegroundInstanceBackend()
-            self.fuseParams = .foregroundInstance
         }
         self.fusionPipeline = fusionPipeline
         self.visionUpdateInterval = max(1, visionUpdateInterval)
@@ -524,35 +623,113 @@ public final class HybridRVMVisionBackend: MattingBackend {
     }
 
     public func reset() {
+        visionQueue.sync {}
+        stateLock.lock()
+        latestVisionTexture = nil
+        visionBusy = false
+        frameCounter = 0
+        lastSourceDims = (0, 0)
+        stateLock.unlock()
         rvm.reset()
         gateBackend.reset()
-        frameCounter = 0
-        cachedVisionTexture = nil
-        lastSourceDims = (0, 0)
     }
 
-    public func computeAlpha(
+    private func ensureVisionStagingPB() throws -> CVPixelBuffer {
+        if let existing = visionStagingPB { return existing }
+        var pb: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            visionStagingWidth,
+            visionStagingHeight,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pb
+        )
+        guard status == kCVReturnSuccess, let created = pb else {
+            throw VideoEngineError.textureCreationFailed("Vision staging CVPixelBuffer \(visionStagingWidth)x\(visionStagingHeight)")
+        }
+        visionStagingPB = created
+        return created
+    }
+
+    func prepareGPUPrePass(device: MTLDevice, sourceDims: (Int, Int)) throws -> HybridPrePassPlan? {
+        guard let rvmPrep = try rvm.prepareGPUBuffer(device: device) else { return nil }
+
+        if lastSourceDims != sourceDims {
+            visionQueue.sync {}
+            stateLock.lock()
+            latestVisionTexture = nil
+            visionBusy = false
+            frameCounter = 0
+            lastSourceDims = sourceDims
+            stateLock.unlock()
+        }
+
+        stateLock.lock()
+        let hasVision = (latestVisionTexture != nil)
+        let busy = visionBusy
+        let count = frameCounter
+        var stagingPB: CVPixelBuffer?
+        var isInitialSync = false
+        if !hasVision {
+            stagingPB = try ensureVisionStagingPB()
+            isInitialSync = true
+        } else if !busy && (count % visionUpdateInterval == 0) {
+            stagingPB = try ensureVisionStagingPB()
+            visionBusy = true
+        }
+        stateLock.unlock()
+
+        return HybridPrePassPlan(
+            rvmBuffer: rvmPrep.buffer,
+            rvmWidth: rvmPrep.width,
+            rvmHeight: rvmPrep.height,
+            visionStagingPB: stagingPB,
+            visionIsInitialSync: isInitialSync
+        )
+    }
+
+    func cancelPrePassVision() {
+        stateLock.lock()
+        visionBusy = false
+        stateLock.unlock()
+    }
+
+    func computeFusedInputs(
         sourcePixelBuffer: CVPixelBuffer,
         commandQueue: MTLCommandQueue,
-        device: MTLDevice
-    ) throws -> (texture: MTLTexture, elapsedMs: Double) {
+        device: MTLDevice,
+        plan: HybridPrePassPlan?
+    ) throws -> (rvmTex: MTLTexture, visionTex: MTLTexture, fuseParams: HybridFuseParams, elapsedMs: Double) {
         let start = CFAbsoluteTimeGetCurrent()
         let dims = (CVPixelBufferGetWidth(sourcePixelBuffer), CVPixelBufferGetHeight(sourcePixelBuffer))
         if lastSourceDims != dims {
-            cachedVisionTexture = nil
+            visionQueue.sync {}
+            stateLock.lock()
+            latestVisionTexture = nil
+            visionBusy = false
             frameCounter = 0
             lastSourceDims = dims
+            stateLock.unlock()
         }
 
-        let shouldRunVision = (cachedVisionTexture == nil) || (frameCounter % visionUpdateInterval == 0)
+        stateLock.lock()
+        let hasVision = (latestVisionTexture != nil)
+        let needsSyncVision = (plan?.visionIsInitialSync == true) || !hasVision
         frameCounter += 1
+        stateLock.unlock()
 
         let rvmTex: MTLTexture
         let visionTex: MTLTexture
 
-        if shouldRunVision {
+        if needsSyncVision {
             let group = DispatchGroup()
-            let boxPB = UncheckedSendable(value: sourcePixelBuffer)
+            let visionInput = plan?.visionStagingPB ?? sourcePixelBuffer
+            let boxPB = UncheckedSendable(value: visionInput)
             let boxQueue = UncheckedSendable(value: commandQueue)
             let boxDevice = UncheckedSendable(value: device)
             let boxGate = UncheckedSendable(value: gateBackend)
@@ -581,11 +758,15 @@ public final class HybridRVMVisionBackend: MattingBackend {
             var rvmError: Error?
             var localRvmTex: MTLTexture?
             do {
-                localRvmTex = try rvm.computeAlpha(
-                    sourcePixelBuffer: sourcePixelBuffer,
-                    commandQueue: commandQueue,
-                    device: device
-                ).texture
+                if plan != nil {
+                    localRvmTex = try rvm.computeAlphaFromPreparedGPUInput(device: device).texture
+                } else {
+                    localRvmTex = try rvm.computeAlpha(
+                        sourcePixelBuffer: sourcePixelBuffer,
+                        commandQueue: commandQueue,
+                        device: device
+                    ).texture
+                }
             } catch {
                 rvmError = error
             }
@@ -605,7 +786,10 @@ public final class HybridRVMVisionBackend: MattingBackend {
 
             switch resolvedVisionResult {
             case .success(let tex):
-                cachedVisionTexture = tex
+                stateLock.lock()
+                latestVisionTexture = tex
+                visionBusy = false
+                stateLock.unlock()
                 visionTex = tex
             case .failure(let err):
                 throw err
@@ -614,19 +798,66 @@ public final class HybridRVMVisionBackend: MattingBackend {
             }
             rvmTex = resolvedRvmTex
         } else {
-            rvmTex = try rvm.computeAlpha(
-                sourcePixelBuffer: sourcePixelBuffer,
-                commandQueue: commandQueue,
-                device: device
-            ).texture
-            guard let cached = cachedVisionTexture else {
+            if let stagedPB = plan?.visionStagingPB {
+                let boxPB = UncheckedSendable(value: stagedPB)
+                let boxQueue = UncheckedSendable(value: commandQueue)
+                let boxDevice = UncheckedSendable(value: device)
+                let boxGate = UncheckedSendable(value: gateBackend)
+                visionQueue.async { [weak self] in
+                    defer {
+                        self?.stateLock.lock()
+                        self?.visionBusy = false
+                        self?.stateLock.unlock()
+                    }
+                    guard let self else { return }
+                    if let vRes = try? boxGate.value.computeAlpha(
+                        sourcePixelBuffer: boxPB.value,
+                        commandQueue: boxQueue.value,
+                        device: boxDevice.value
+                    ) {
+                        self.stateLock.lock()
+                        self.latestVisionTexture = vRes.texture
+                        self.stateLock.unlock()
+                    }
+                }
+            }
+
+            if plan != nil {
+                rvmTex = try rvm.computeAlphaFromPreparedGPUInput(device: device).texture
+            } else {
+                rvmTex = try rvm.computeAlpha(
+                    sourcePixelBuffer: sourcePixelBuffer,
+                    commandQueue: commandQueue,
+                    device: device
+                ).texture
+            }
+
+            stateLock.lock()
+            let cached = latestVisionTexture
+            stateLock.unlock()
+            guard let resolvedVis = cached else {
                 throw VideoEngineError.modelInferenceFailed("\(name) cached Vision texture missing")
             }
-            visionTex = cached
+            visionTex = resolvedVis
         }
 
-        let w = rvmTex.width
-        let h = rvmTex.height
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        return (rvmTex, visionTex, fuseParams, elapsedMs)
+    }
+
+    public func computeAlpha(
+        sourcePixelBuffer: CVPixelBuffer,
+        commandQueue: MTLCommandQueue,
+        device: MTLDevice
+    ) throws -> (texture: MTLTexture, elapsedMs: Double) {
+        let inputs = try computeFusedInputs(
+            sourcePixelBuffer: sourcePixelBuffer,
+            commandQueue: commandQueue,
+            device: device,
+            plan: nil
+        )
+        let w = inputs.rvmTex.width
+        let h = inputs.rvmTex.height
         let outTex: MTLTexture
         if let existing = outputTexture, existing.width == w, existing.height == h, existing.pixelFormat == .r16Float {
             outTex = existing
@@ -651,10 +882,10 @@ public final class HybridRVMVisionBackend: MattingBackend {
             throw VideoEngineError.metalCommandQueueUnavailable
         }
 
-        var params = fuseParams
+        var params = inputs.fuseParams
         enc.setComputePipelineState(fusionPipeline)
-        enc.setTexture(rvmTex, index: 0)
-        enc.setTexture(visionTex, index: 1)
+        enc.setTexture(inputs.rvmTex, index: 0)
+        enc.setTexture(inputs.visionTex, index: 1)
         enc.setTexture(outTex, index: 2)
         enc.setBytes(&params, length: MemoryLayout<HybridFuseParams>.stride, index: 0)
         let tw = min(16, max(1, fusionPipeline.threadExecutionWidth))
@@ -667,8 +898,7 @@ public final class HybridRVMVisionBackend: MattingBackend {
         cmd.commit()
         cmd.waitUntilCompleted()
 
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        return (outTex, elapsedMs)
+        return (outTex, inputs.elapsedMs)
     }
 }
 
@@ -681,7 +911,8 @@ public final class VisionPersonMattingBackend: MattingBackend {
     public var isAvailable: Bool { true }
 
     private let request: VNGeneratePersonSegmentationRequest
-    private var outputTexture: MTLTexture?
+    private var outputTextureRing: [MTLTexture?] = [nil, nil]
+    private var nextSlot: Int = 0
 
     public init(qualityLevel: VNGeneratePersonSegmentationRequest.QualityLevel) {
         self.qualityLevel = qualityLevel
@@ -705,9 +936,11 @@ public final class VisionPersonMattingBackend: MattingBackend {
         guard let observation = request.results?.first else {
             throw VideoEngineError.modelInferenceFailed("\(name) produced no observation")
         }
+        let slot = nextSlot
+        nextSlot ^= 1
         let tex = try PixelBufferConvert.copySingleChannelToTexture(
             observation.pixelBuffer,
-            cachedTexture: &outputTexture,
+            cachedTexture: &outputTextureRing[slot],
             device: device
         )
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
@@ -720,7 +953,8 @@ public final class VisionPersonMattingBackend: MattingBackend {
 /// Apple Vision subject foreground instance mask backend (macOS 14+).
 public final class VisionForegroundInstanceBackend: MattingBackend {
     public let name = "Vision-FG"
-    private var outputTexture: MTLTexture?
+    private var outputTextureRing: [MTLTexture?] = [nil, nil]
+    private var nextSlot: Int = 0
 
     public init() {}
 
@@ -746,25 +980,28 @@ public final class VisionForegroundInstanceBackend: MattingBackend {
         let handler = VNImageRequestHandler(cvPixelBuffer: sourcePixelBuffer, options: [:])
         try handler.perform([request])
 
+        let slot = nextSlot
+        nextSlot ^= 1
+
         guard let result = request.results?.first else {
             let w = CVPixelBufferGetWidth(sourcePixelBuffer)
             let h = CVPixelBufferGetHeight(sourcePixelBuffer)
-            let fallback = try makeEmptyAlphaTexture(width: min(w, 512), height: min(h, 288), device: device)
+            let fallback = try makeEmptyAlphaTexture(width: min(w, 512), height: min(h, 288), slot: slot, device: device)
             return (fallback, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
         }
 
         let maskPB = try result.generateScaledMaskForImage(forInstances: result.allInstances, from: handler)
         let tex = try PixelBufferConvert.copySingleChannelToTexture(
             maskPB,
-            cachedTexture: &outputTexture,
+            cachedTexture: &outputTextureRing[slot],
             device: device
         )
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         return (tex, elapsedMs)
     }
 
-    private func makeEmptyAlphaTexture(width: Int, height: Int, device: MTLDevice) throws -> MTLTexture {
-        if let tex = outputTexture, tex.width == width, tex.height == height, tex.pixelFormat == .r8Unorm {
+    private func makeEmptyAlphaTexture(width: Int, height: Int, slot: Int, device: MTLDevice) throws -> MTLTexture {
+        if let tex = outputTextureRing[slot], tex.width == width, tex.height == height, tex.pixelFormat == .r8Unorm {
             let zeros = [UInt8](repeating: 0, count: width * height)
             zeros.withUnsafeBytes { buf in
                 tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: buf.baseAddress!, bytesPerRow: width)
@@ -781,7 +1018,7 @@ public final class VisionForegroundInstanceBackend: MattingBackend {
         zeros.withUnsafeBytes { buf in
             tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: buf.baseAddress!, bytesPerRow: width)
         }
-        outputTexture = tex
+        outputTextureRing[slot] = tex
         return tex
     }
 }
@@ -803,9 +1040,27 @@ public final class CoreMLDepthBackend {
     private var inputDataType: MLMultiArrayDataType = .float32
     private var inputIsNHWC: Bool = false
 
+    public struct DepthPrePassPlan {
+        public let buffer: MTLBuffer
+        public let width: Int
+        public let height: Int
+        public let runSync: Bool
+    }
+
+    private let depthQueue = DispatchQueue(label: "com.open360link.depth.async", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var outputTextureRing: [MTLTexture?] = [nil, nil]
+    private var nextSlot: Int = 0
+    private var latestTexture: MTLTexture?
+    private var depthBusy: Bool = false
+
     private var cachedTexture: MTLTexture?
     private var cachedRGBBytes: [UInt8] = []
     private var reusableArray: MLMultiArray?
+    private var gpuInputMetalBuffer: MTLBuffer?
+    private var gpuInputArray: MLMultiArray?
+    private var reusableRawDepth: [Float] = []
+    private var reusableDepthF16: [UInt16] = []
     private var frameCounter: Int = 0
     private var runningMin: Float = 0
     private var runningMax: Float = 1
@@ -816,9 +1071,14 @@ public final class CoreMLDepthBackend {
     }
 
     public func reset() {
+        depthQueue.sync {}
+        stateLock.lock()
+        latestTexture = nil
+        depthBusy = false
         frameCounter = 0
         hasStats = false
         cachedTexture = nil
+        stateLock.unlock()
     }
 
     private func ensureLoaded() throws -> MLModel {
@@ -868,6 +1128,150 @@ public final class CoreMLDepthBackend {
         return loaded
     }
 
+    public func prepareGPUPrePassIfNeeded(device: MTLDevice, updateInterval: Int = 3) throws -> DepthPrePassPlan? {
+        guard isAvailable else { return nil }
+        _ = try ensureLoaded()
+        guard !inputIsImage && !inputIsNHWC && inputDataType == .float32 else { return nil }
+
+        let interval = max(1, updateInterval)
+        stateLock.lock()
+        let hasDepth = (latestTexture != nil)
+        let busy = depthBusy
+        let count = frameCounter
+        let runSync: Bool
+        if !hasDepth {
+            runSync = true
+        } else if !busy && (count % interval == 0) {
+            runSync = false
+            depthBusy = true
+        } else {
+            stateLock.unlock()
+            return nil
+        }
+        stateLock.unlock()
+
+        let w = inputWidth
+        let h = inputHeight
+        let plane = w * h
+        let byteCount = 3 * plane * MemoryLayout<Float>.stride
+        let buf: MTLBuffer
+        if let existing = gpuInputMetalBuffer, existing.length == byteCount {
+            buf = existing
+        } else {
+            guard let created = device.makeBuffer(length: byteCount, options: .storageModeShared) else {
+                stateLock.lock()
+                depthBusy = false
+                stateLock.unlock()
+                throw VideoEngineError.textureCreationFailed("Depth GPU src buffer \(w)x\(h)")
+            }
+            gpuInputMetalBuffer = created
+            gpuInputArray = try MLMultiArray(
+                dataPointer: created.contents(),
+                shape: [1, 3, NSNumber(value: h), NSNumber(value: w)],
+                dataType: .float32,
+                strides: [NSNumber(value: 3 * plane), NSNumber(value: plane), NSNumber(value: w), 1],
+                deallocator: { _ in _ = created }
+            )
+            buf = created
+        }
+
+        return DepthPrePassPlan(buffer: buf, width: w, height: h, runSync: runSync)
+    }
+
+    public func cancelPrePassDepth() {
+        stateLock.lock()
+        depthBusy = false
+        stateLock.unlock()
+    }
+
+    public func estimateDepthAsync(
+        device: MTLDevice,
+        plan: DepthPrePassPlan?,
+        fallbackSourcePB: CVPixelBuffer,
+        updateInterval: Int = 3
+    ) throws -> (texture: MTLTexture?, elapsedMs: Double) {
+        guard isAvailable else { return (nil, 0) }
+        guard let plan else {
+            stateLock.lock()
+            frameCounter += 1
+            let tex = latestTexture
+            stateLock.unlock()
+            return (tex, 0)
+        }
+
+        let loaded = try ensureLoaded()
+        guard let inputArr = gpuInputArray else {
+            cancelPrePassDepth()
+            return try estimateDepth(sourcePixelBuffer: fallbackSourcePB, device: device, updateInterval: updateInterval)
+        }
+
+        stateLock.lock()
+        frameCounter += 1
+        stateLock.unlock()
+
+        if plan.runSync {
+            let start = CFAbsoluteTimeGetCurrent()
+            let provider = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(multiArray: inputArr)])
+            let pred = try loaded.prediction(from: provider)
+            guard let outFeature = pred.featureValue(for: outputName) else {
+                throw VideoEngineError.modelInferenceFailed("Missing depth output '\(outputName)'")
+            }
+            let slot = nextSlot
+            let tex: MTLTexture
+            if let arr = outFeature.multiArrayValue {
+                tex = try uploadNormalizedDepth(arr, destination: &outputTextureRing[slot], device: device)
+            } else if let pb = outFeature.imageBufferValue {
+                tex = try PixelBufferConvert.copySingleChannelToTexture(pb, cachedTexture: &outputTextureRing[slot], device: device)
+            } else {
+                throw VideoEngineError.modelInferenceFailed("Unsupported depth output feature type")
+            }
+            nextSlot ^= 1
+            stateLock.lock()
+            latestTexture = tex
+            depthBusy = false
+            stateLock.unlock()
+            return (tex, (CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+        } else {
+            let boxLoaded = UncheckedSendable(value: loaded)
+            let boxInput = UncheckedSendable(value: inputArr)
+            let boxDevice = UncheckedSendable(value: device)
+            let keyIn = inputName
+            let keyOut = outputName
+            depthQueue.async { [weak self] in
+                defer {
+                    self?.stateLock.lock()
+                    self?.depthBusy = false
+                    self?.stateLock.unlock()
+                }
+                guard let self else { return }
+                guard let provider = try? MLDictionaryFeatureProvider(dictionary: [keyIn: MLFeatureValue(multiArray: boxInput.value)]),
+                      let pred = try? boxLoaded.value.prediction(from: provider),
+                      let outFeature = pred.featureValue(for: keyOut) else {
+                    return
+                }
+                let slot = self.nextSlot
+                let tex: MTLTexture?
+                if let arr = outFeature.multiArrayValue {
+                    tex = try? self.uploadNormalizedDepth(arr, destination: &self.outputTextureRing[slot], device: boxDevice.value)
+                } else if let pb = outFeature.imageBufferValue {
+                    tex = try? PixelBufferConvert.copySingleChannelToTexture(pb, cachedTexture: &self.outputTextureRing[slot], device: boxDevice.value)
+                } else {
+                    tex = nil
+                }
+                if let tex {
+                    self.nextSlot ^= 1
+                    self.stateLock.lock()
+                    self.latestTexture = tex
+                    self.stateLock.unlock()
+                }
+            }
+            stateLock.lock()
+            let current = latestTexture
+            stateLock.unlock()
+            return (current, 0)
+        }
+    }
+
     public func estimateDepth(
         sourcePixelBuffer: CVPixelBuffer,
         device: MTLDevice,
@@ -905,7 +1309,7 @@ public final class CoreMLDepthBackend {
 
         let tex: MTLTexture
         if let arr = outFeature.multiArrayValue {
-            tex = try uploadNormalizedDepth(arr, device: device)
+            tex = try uploadNormalizedDepth(arr, destination: &cachedTexture, device: device)
         } else if let pb = outFeature.imageBufferValue {
             tex = try PixelBufferConvert.copySingleChannelToTexture(pb, cachedTexture: &cachedTexture, device: device)
         } else {
@@ -984,7 +1388,7 @@ public final class CoreMLDepthBackend {
         return arr
     }
 
-    private func uploadNormalizedDepth(_ arr: MLMultiArray, device: MTLDevice) throws -> MTLTexture {
+    private func uploadNormalizedDepth(_ arr: MLMultiArray, destination: inout MTLTexture?, device: MTLDevice) throws -> MTLTexture {
         let shape = arr.shape.map(\.intValue)
         let strides = arr.strides.map(\.intValue)
         let h: Int
@@ -1009,7 +1413,9 @@ public final class CoreMLDepthBackend {
             throw VideoEngineError.modelInferenceFailed("Unexpected depth shape \(shape)")
         }
 
-        var raw = [Float](repeating: 0, count: w * h)
+        if reusableRawDepth.count != w * h {
+            reusableRawDepth = [Float](repeating: 0, count: w * h)
+        }
         var minV: Float = .greatestFiniteMagnitude
         var maxV: Float = -.greatestFiniteMagnitude
 
@@ -1019,7 +1425,7 @@ public final class CoreMLDepthBackend {
             for y in 0..<h {
                 for x in 0..<w {
                     let v = Float(Float16(bitPattern: p[y * sy + x * sx]))
-                    raw[y * w + x] = v
+                    reusableRawDepth[y * w + x] = v
                     if v.isFinite { minV = min(minV, v); maxV = max(maxV, v) }
                 }
             }
@@ -1028,7 +1434,7 @@ public final class CoreMLDepthBackend {
             for y in 0..<h {
                 for x in 0..<w {
                     let v = p[y * sy + x * sx]
-                    raw[y * w + x] = v
+                    reusableRawDepth[y * w + x] = v
                     if v.isFinite { minV = min(minV, v); maxV = max(maxV, v) }
                 }
             }
@@ -1038,9 +1444,9 @@ public final class CoreMLDepthBackend {
 
         // Percentile range (2nd..98th) with EMA smoothing avoids bokeh pumping on outlier pixels
         var finiteVals: [Float] = []
-        finiteVals.reserveCapacity(raw.count / 4)
-        for i in stride(from: 0, to: raw.count, by: 4) where raw[i].isFinite {
-            finiteVals.append(raw[i])
+        finiteVals.reserveCapacity(reusableRawDepth.count / 4)
+        for i in stride(from: 0, to: reusableRawDepth.count, by: 4) where reusableRawDepth[i].isFinite {
+            finiteVals.append(reusableRawDepth[i])
         }
         if !finiteVals.isEmpty {
             finiteVals.sort()
@@ -1059,14 +1465,16 @@ public final class CoreMLDepthBackend {
             runningMax = runningMax * 0.8 + maxV * 0.2
         }
         let span = max(1e-5, runningMax - runningMin)
-        var outF16 = [UInt16](repeating: 0, count: w * h)
-        for i in 0..<raw.count {
-            let n = max(0, min(1, (raw[i] - runningMin) / span))
-            outF16[i] = Float16(n).bitPattern
+        if reusableDepthF16.count != w * h {
+            reusableDepthF16 = [UInt16](repeating: 0, count: w * h)
+        }
+        for i in 0..<reusableRawDepth.count {
+            let n = max(0, min(1, (reusableRawDepth[i] - runningMin) / span))
+            reusableDepthF16[i] = Float16(n).bitPattern
         }
 
         let tex: MTLTexture
-        if let existing = cachedTexture, existing.width == w, existing.height == h, existing.pixelFormat == .r16Float {
+        if let existing = destination, existing.width == w, existing.height == h, existing.pixelFormat == .r16Float {
             tex = existing
         } else {
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: w, height: h, mipmapped: false)
@@ -1075,11 +1483,11 @@ public final class CoreMLDepthBackend {
             guard let created = device.makeTexture(descriptor: desc) else {
                 throw VideoEngineError.textureCreationFailed("Depth texture \(w)x\(h)")
             }
-            cachedTexture = created
+            destination = created
             tex = created
         }
 
-        outF16.withUnsafeBytes { buf in
+        reusableDepthF16.withUnsafeBytes { buf in
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: buf.baseAddress!, bytesPerRow: w * 2)
         }
         return tex
@@ -1265,14 +1673,20 @@ enum PixelBufferConvert {
         case kCVPixelFormatType_OneComponent32Float:
             let tex = try ensureTexture(cached: &cachedTexture, width: w, height: h, format: .r16Float, device: device)
             var outF16 = [UInt16](repeating: 0, count: w * h)
-            let srcBytes = base.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<h {
-                let rowPtr = UnsafeRawPointer(srcBytes.advanced(by: y * bpr)).assumingMemoryBound(to: Float.self)
-                let dstRow = y * w
-                for x in 0..<w {
-                    let v = max(0, min(1, rowPtr[x]))
-                    outF16[dstRow + x] = Float16(v).bitPattern
-                }
+            outF16.withUnsafeMutableBufferPointer { dstBuf in
+                var srcImg = vImage_Buffer(
+                    data: base,
+                    height: vImagePixelCount(h),
+                    width: vImagePixelCount(w),
+                    rowBytes: bpr
+                )
+                var dstImg = vImage_Buffer(
+                    data: dstBuf.baseAddress!,
+                    height: vImagePixelCount(h),
+                    width: vImagePixelCount(w),
+                    rowBytes: w * MemoryLayout<UInt16>.stride
+                )
+                vImageConvert_PlanarFtoPlanar16F(&srcImg, &dstImg, vImage_Flags(kvImageNoFlags))
             }
             outF16.withUnsafeBytes { buf in
                 tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: buf.baseAddress!, bytesPerRow: w * 2)

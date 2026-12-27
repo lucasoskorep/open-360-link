@@ -479,12 +479,50 @@ public struct StudioWindowView: View {
                 sidebarSection("Quick Presets") {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
                         presetButton(
-                            title: "Hybrid R×FG",
+                            title: "Hybrid R×FG 60",
+                            isActive: studioVM.config.captureProfile == .smooth1080p60
+                                && studioVM.config.primaryMattingEngine == .hybridRVMVisionFG
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: MattingEngineChoice.hybridRVMVisionFG.isAvailable
+                                ? "1080p60, Hybrid RVM-960 × Vision-FG (async), Depth Bokeh (0.78), Guided+EMA+Spill"
+                                : "Requires macOS 14+ and RVM 960×540 model"
+                        ) {
+                            applyPreset(
+                                profile: .smooth1080p60,
+                                engine: .hybridRVMVisionFG,
+                                background: .depthBokeh,
+                                blurIntensity: 0.78,
+                                label: "Hybrid R×FG 60"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.hybridRVMVisionFG.isAvailable)
+
+                        presetButton(
+                            title: "Hybrid 512×FG 60",
+                            isActive: studioVM.config.captureProfile == .smooth1080p60
+                                && studioVM.config.primaryMattingEngine == .hybridRVM512VisionFG
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: MattingEngineChoice.hybridRVM512VisionFG.isAvailable
+                                ? "1080p60 locked, Hybrid RVM-512 × Vision-FG (async), Depth Bokeh (0.78), Fast Guided+EMA+Spill"
+                                : "Requires macOS 14+ and RVM 512×288 model"
+                        ) {
+                            applyPreset(
+                                profile: .smooth1080p60,
+                                engine: .hybridRVM512VisionFG,
+                                background: .depthBokeh,
+                                blurIntensity: 0.78,
+                                label: "Hybrid 512×FG 60"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.hybridRVM512VisionFG.isAvailable)
+
+                        presetButton(
+                            title: "Hybrid R×FG 4K→30",
                             isActive: studioVM.config.captureProfile == .studio4KTo1080p30
                                 && studioVM.config.primaryMattingEngine == .hybridRVMVisionFG
                                 && studioVM.config.backgroundStyle == .depthBokeh,
                             help: MattingEngineChoice.hybridRVMVisionFG.isAvailable
-                                ? "4K→1080p30, Hybrid RVM × Vision-FG, Depth Bokeh (0.78), Guided+EMA+Spill"
+                                ? "4K→1080p30 supersampled, Hybrid RVM × Vision-FG, Depth Bokeh (0.78), Guided+EMA+Spill"
                                 : "Requires macOS 14+ and RVM 960×540 model"
                         ) {
                             applyPreset(
@@ -492,10 +530,27 @@ public struct StudioWindowView: View {
                                 engine: .hybridRVMVisionFG,
                                 background: .depthBokeh,
                                 blurIntensity: 0.78,
-                                label: "Hybrid R×FG"
+                                label: "Hybrid R×FG 4K→30"
                             )
                         }
                         .disabled(!MattingEngineChoice.hybridRVMVisionFG.isAvailable)
+
+                        presetButton(
+                            title: "Hybrid R×V 60",
+                            isActive: studioVM.config.captureProfile == .smooth1080p60
+                                && studioVM.config.primaryMattingEngine == .hybridRVMVision
+                                && studioVM.config.backgroundStyle == .depthBokeh,
+                            help: "1080p60, Hybrid RVM × Vision (async), Depth Bokeh (0.72), Guided+EMA+Spill"
+                        ) {
+                            applyPreset(
+                                profile: .smooth1080p60,
+                                engine: .hybridRVMVision,
+                                background: .depthBokeh,
+                                blurIntensity: 0.72,
+                                label: "Hybrid R×V 60"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.hybridRVMVision.isAvailable)
 
                         presetButton(
                             title: "Studio 30",
@@ -510,39 +565,6 @@ public struct StudioWindowView: View {
                                 background: .depthBokeh,
                                 blurIntensity: 0.72,
                                 label: "Studio 30"
-                            )
-                        }
-
-                        presetButton(
-                            title: "Hybrid R×V",
-                            isActive: studioVM.config.captureProfile == .studio4KTo1080p30
-                                && studioVM.config.primaryMattingEngine == .hybridRVMVision
-                                && studioVM.config.backgroundStyle == .depthBokeh,
-                            help: "4K→1080p30, Hybrid RVM × Vision, Depth Bokeh (0.72), Guided+EMA+Spill"
-                        ) {
-                            applyPreset(
-                                profile: .studio4KTo1080p30,
-                                engine: .hybridRVMVision,
-                                background: .depthBokeh,
-                                blurIntensity: 0.72,
-                                label: "Hybrid R×V"
-                            )
-                        }
-                        .disabled(!MattingEngineChoice.hybridRVMVision.isAvailable)
-
-                        presetButton(
-                            title: "Smooth 60",
-                            isActive: studioVM.config.captureProfile == .smooth1080p60
-                                && studioVM.config.primaryMattingEngine == .rvm512x288
-                                && studioVM.config.backgroundStyle == .gaussianBlur,
-                            help: "1080p60, RVM 512×288, Gaussian Blur (0.72)"
-                        ) {
-                            applyPreset(
-                                profile: .smooth1080p60,
-                                engine: .rvm512x288,
-                                background: .gaussianBlur,
-                                blurIntensity: 0.72,
-                                label: "Smooth 60"
                             )
                         }
 
