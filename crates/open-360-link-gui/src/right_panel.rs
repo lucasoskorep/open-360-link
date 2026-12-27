@@ -8,8 +8,9 @@ use open_360_link_protocol::{
     Gesture,
 };
 
+use crate::actions;
 use crate::state::{
-    BackgroundEffectMode, CameraAppState, ColorPresetSlot, PtzPresetSlot, RightSidebarTab,
+    BackgroundEffectMode, CameraAppState, ColorPresetSlot, RightSidebarTab,
     ISO_LIST, SHUTTER_DENOM_LIST,
 };
 use crate::theme::{
@@ -115,14 +116,14 @@ pub fn render_right_settings_panel<T: UvcControlTransport>(
 // ============================================================================
 fn render_view_tab<T: UvcControlTransport>(
     ui: &mut Ui,
-    _ctx: &Context,
+    ctx: &Context,
     state: &mut CameraAppState,
     ctrl: &mut Insta360CameraController<T>,
-    _video: &VideoPreviewEngine,
+    video: &VideoPreviewEngine,
     theme: &InsTheme,
 ) {
     // ------------------------------------------------------------------------
-    // Card 1: `View Adjustment`
+    // Card 1: `View Adjustment` + Hardware PTZ Presets
     // ------------------------------------------------------------------------
     ins_card(ui, theme, |ui| {
         if ins_section_header(ui, "View Adjustment", theme, Some("Center gimbal & reset zoom")) {
@@ -150,12 +151,20 @@ fn render_view_tab<T: UvcControlTransport>(
             // Right Side: Vertical Zoom Rocker (`DefAdjustment.qml`)
             render_zoom_rocker(ui, state, ctrl, theme);
         });
+
+        ui.add_space(10.0_f32);
+        let (div_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0_f32), Sense::hover());
+        ui.painter().rect_filled(div_rect, Rounding::ZERO, theme.border02);
+        ui.add_space(8.0_f32);
+
+        // Hardware PTZ Preset Positions (`0..6`)
+        render_ptz_presets(ui, ctx, state, ctrl, video, theme);
     });
 
     ui.add_space(10.0_f32);
 
     // ------------------------------------------------------------------------
-    // Card 2: `Tracking Settings` / `Framing Settings`
+    // Card 2: `Tracking Settings` / `Framing Settings` + Smart Composition
     // ------------------------------------------------------------------------
     ins_card(ui, theme, |ui| {
         let title = if ctrl.capabilities().support_ptz_drag {
@@ -166,6 +175,27 @@ fn render_view_tab<T: UvcControlTransport>(
         ins_section_header(ui, title, theme, None);
 
         ui.add_space(6.0_f32);
+
+        // Smart Composition (AI Zoom + Head / Half Body / Whole Body framing)
+        if ctrl.capabilities().support_auto_track || ctrl.capabilities().support_auto_framing {
+            let mut ai_zoom = state.ai_zoom_enabled;
+            if ins_switch_row(
+                ui,
+                "Smart Composition",
+                Some("Automatically adjust AI zoom and framing composition during tracking"),
+                &mut ai_zoom,
+                true,
+                theme,
+            ) {
+                let _ = actions::set_ai_zoom(state, ctrl, ai_zoom);
+            }
+
+            if state.ai_zoom_enabled {
+                ui.add_space(4.0_f32);
+                render_composition_cards(ui, state, ctrl, theme);
+            }
+            ui.add_space(8.0_f32);
+        }
 
         // Pause-Track Area row
         if ctrl.capabilities().support_area_track {
@@ -807,7 +837,57 @@ fn render_more_tab<T: UvcControlTransport>(
     ui.add_space(10.0_f32);
 
     // ------------------------------------------------------------------------
-    // Card 3: `Other Settings`
+    // Card 3: `Privacy Mode` (Hardware Sleep + Ultimate Privacy Mute Sync)
+    // ------------------------------------------------------------------------
+    if ctrl.capabilities().support_privacy_mode {
+        ins_card(ui, theme, |ui| {
+            ins_section_header(ui, "Privacy Mode", theme, None);
+            ui.add_space(6.0_f32);
+
+            let mut sleep = state.privacy_sleep;
+            if ins_switch_row(
+                ui,
+                "Privacy Sleep",
+                Some("Tilt gimbal downward and enter hardware privacy sleep mode"),
+                &mut sleep,
+                true,
+                theme,
+            ) {
+                match actions::set_privacy_sleep(state, ctrl, sleep) {
+                    Ok(()) => {
+                        let msg = if sleep {
+                            "Privacy Sleep enabled (gimbal down)"
+                        } else {
+                            "Privacy Sleep disabled (camera awake)"
+                        };
+                        state.show_toast(msg, false);
+                    }
+                    Err(e) => {
+                        state.show_toast(format!("Privacy Sleep failed: {e}"), true);
+                    }
+                }
+            }
+
+            let mut ult = state.ultimate_privacy;
+            if ins_switch_row(
+                ui,
+                "Mute in Privacy Mode",
+                Some("Automatically mute microphone when Privacy Sleep is active"),
+                &mut ult,
+                true,
+                theme,
+            ) {
+                if let Err(e) = actions::set_ultimate_privacy(state, ctrl, ult) {
+                    state.show_toast(format!("Mute in Privacy Mode failed: {e}"), true);
+                }
+            }
+        });
+
+        ui.add_space(10.0_f32);
+    }
+
+    // ------------------------------------------------------------------------
+    // Card 4: `Other Settings`
     // ------------------------------------------------------------------------
     ins_card(ui, theme, |ui| {
         ins_section_header(ui, "Other Settings", theme, None);
@@ -1251,51 +1331,27 @@ fn render_ptz_presets<T: UvcControlTransport>(
                     .map(|idx| state.ptz_presets[idx].id)
                     .unwrap_or_else(|| state.ptz_presets.len() as u8);
 
-                if next_id < 10 {
-                    if let Ok((pan_arc, tilt_arc)) = ctrl.get_pantilt_absolute() {
-                        state.pan_deg = (pan_arc as f32 / 3600.0_f32).clamp(-130.0_f32, 130.0_f32);
-                        state.tilt_deg = (tilt_arc as f32 / 3600.0_f32).clamp(-90.0_f32, 90.0_f32);
+                if next_id < actions::MAX_HARDWARE_PRESETS {
+                    match actions::save_ptz_preset(state, ctrl, next_id) {
+                        Ok(()) => {
+                            let img = video.capture_thumbnail();
+                            let tex = ctx.load_texture(
+                                format!("ptz_preset_{}", next_id),
+                                img.clone(),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            if let Some(slot) = state.ptz_presets.iter_mut().find(|s| s.id == next_id) {
+                                slot.thumbnail = Some(tex);
+                                slot.raw_thumb = Some(img);
+                            }
+                            state.show_toast(format!("Saved hardware Preset {}", next_id + 1), false);
+                        }
+                        Err(e) => {
+                            state.show_toast(format!("Failed to save preset: {e}"), true);
+                        }
                     }
-                    if let Ok(z) = ctrl.get_zoom() {
-                        state.zoom_x = (z as f32 / 100.0_f32).clamp(1.0_f32, 4.0_f32);
-                    }
-                    let img = video.capture_thumbnail();
-                    let tex = ctx.load_texture(
-                        format!("ptz_preset_{}", next_id),
-                        img.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
-
-                    if let Some(slot) = state.ptz_presets.iter_mut().find(|s| s.id == next_id) {
-                        slot.saved = true;
-                        slot.pan_deg = state.pan_deg;
-                        slot.tilt_deg = state.tilt_deg;
-                        slot.zoom_x = state.zoom_x;
-                        slot.host_x = state.host_ptz_x;
-                        slot.host_y = state.host_ptz_y;
-                        slot.mode = state.video_mode;
-                        slot.thumbnail = Some(tex);
-                        slot.raw_thumb = Some(img);
-                        slot.renaming = false;
-                        state.active_preset_id = Some(slot.id);
-                    } else {
-                        let slot = PtzPresetSlot {
-                            id: next_id,
-                            name: format!("Preset {}", next_id + 1),
-                            saved: true,
-                            pan_deg: state.pan_deg,
-                            tilt_deg: state.tilt_deg,
-                            zoom_x: state.zoom_x,
-                            host_x: state.host_ptz_x,
-                            host_y: state.host_ptz_y,
-                            mode: state.video_mode,
-                            thumbnail: Some(tex),
-                            raw_thumb: Some(img),
-                            renaming: false,
-                        };
-                        state.ptz_presets.push(slot);
-                        state.active_preset_id = Some(next_id);
-                    }
+                } else {
+                    state.show_toast("All 6 hardware preset slots are full (right-click a slot to update or delete)", true);
                 }
             }
 
@@ -1397,50 +1453,40 @@ fn render_ptz_presets<T: UvcControlTransport>(
             }
 
             if let Some(id) = recall_id {
-                if let Some(slot) = state.ptz_presets.iter().find(|s| s.id == id).cloned() {
-                    state.pan_deg = slot.pan_deg;
-                    state.tilt_deg = slot.tilt_deg;
-                    state.zoom_x = slot.zoom_x;
-                    state.video_mode = slot.mode;
-                    state.active_preset_id = Some(slot.id);
-                    state.ready_auto_track = false;
-                    let _ = ctrl.set_pantilt_absolute(
-                        (slot.pan_deg * 3600.0_f32) as i32,
-                        (slot.tilt_deg * 3600.0_f32) as i32,
-                    );
-                    let _ = ctrl.set_zoom((slot.zoom_x * 100.0_f32) as u16);
+                if let Err(e) = actions::recall_ptz_preset(state, ctrl, id) {
+                    state.show_toast(format!("Failed to recall preset: {e}"), true);
                 }
             }
 
             if let Some(id) = update_id {
-                if let Ok((pan_arc, tilt_arc)) = ctrl.get_pantilt_absolute() {
-                    state.pan_deg = (pan_arc as f32 / 3600.0_f32).clamp(-130.0_f32, 130.0_f32);
-                    state.tilt_deg = (tilt_arc as f32 / 3600.0_f32).clamp(-90.0_f32, 90.0_f32);
-                }
-                if let Ok(z) = ctrl.get_zoom() {
-                    state.zoom_x = (z as f32 / 100.0_f32).clamp(1.0_f32, 4.0_f32);
-                }
-                if let Some(slot) = state.ptz_presets.iter_mut().find(|s| s.id == id) {
-                    slot.pan_deg = state.pan_deg;
-                    slot.tilt_deg = state.tilt_deg;
-                    slot.zoom_x = state.zoom_x;
-                    slot.host_x = state.host_ptz_x;
-                    slot.host_y = state.host_ptz_y;
-                    slot.mode = state.video_mode;
-                    let img = video.capture_thumbnail();
-                    let tex = ctx.load_texture(
-                        format!("ptz_preset_{}", slot.id),
-                        img.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
-                    slot.thumbnail = Some(tex);
-                    slot.raw_thumb = Some(img);
+                match actions::save_ptz_preset(state, ctrl, id) {
+                    Ok(()) => {
+                        let img = video.capture_thumbnail();
+                        let tex = ctx.load_texture(
+                            format!("ptz_preset_{}", id),
+                            img.clone(),
+                            egui::TextureOptions::LINEAR,
+                        );
+                        if let Some(slot) = state.ptz_presets.iter_mut().find(|s| s.id == id) {
+                            slot.thumbnail = Some(tex);
+                            slot.raw_thumb = Some(img);
+                        }
+                        state.show_toast(format!("Updated Preset {}", id + 1), false);
+                    }
+                    Err(e) => {
+                        state.show_toast(format!("Failed to update preset: {e}"), true);
+                    }
                 }
             }
 
             if let Some(id) = delete_id {
-                if let Some(slot) = state.ptz_presets.iter_mut().find(|s| s.id == id) {
-                    slot.saved = false;
+                match actions::delete_ptz_preset(state, ctrl, id) {
+                    Ok(()) => {
+                        state.show_toast(format!("Deleted Preset {}", id + 1), false);
+                    }
+                    Err(e) => {
+                        state.show_toast(format!("Failed to delete preset: {e}"), true);
+                    }
                 }
             }
         });
@@ -1522,12 +1568,7 @@ fn render_composition_cards<T: UvcControlTransport>(
             );
 
             if resp.clicked() {
-                if !state.ai_zoom_enabled {
-                    state.ai_zoom_enabled = true;
-                    let _ = ctrl.set_ai_zoom(true);
-                }
-                state.composition_style = style;
-                let _ = ctrl.set_composition_style(style);
+                let _ = actions::set_composition_style(state, ctrl, style);
             }
         }
     });

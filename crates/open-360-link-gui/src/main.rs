@@ -1,3 +1,4 @@
+mod actions;
 mod right_panel;
 mod state;
 mod theme;
@@ -145,134 +146,7 @@ impl Insta360App {
     }
 
     fn sync_device_info(&mut self) {
-        if let Ok(info) = self.controller.get_device_info() {
-            self.state.device_info = info;
-        }
-        if let Ok(ptz) = self.controller.get_ptz_version_and_angles() {
-            self.state.pan_deg = (ptz.pan as f32 / 10.0_f32).clamp(-130.0_f32, 130.0_f32);
-            self.state.tilt_deg = (ptz.tilt as f32 / 10.0_f32).clamp(-90.0_f32, 90.0_f32);
-            self.state.zoom_x = (ptz.zoom as f32 / 100.0_f32).clamp(1.0_f32, 4.0_f32);
-            self.state.ptz_info = ptz;
-        }
-        if let Ok(status) = self.controller.get_device_status() {
-            self.state.device_status = status;
-        }
-        if let Ok((mode, _)) = self.controller.get_video_mode() {
-            self.state.video_mode = mode;
-        }
-        if let Ok(b) = self.controller.get_brightness() {
-            self.state.brightness = b.clamp(0, 100);
-        }
-        if let Ok(c) = self.controller.get_contrast() {
-            self.state.contrast = c.clamp(0, 100);
-        }
-        if let Ok(s) = self.controller.get_saturation() {
-            self.state.saturation = s.clamp(0, 100);
-        }
-        if let Ok(sh) = self.controller.get_sharpness() {
-            self.state.sharpness = sh.clamp(0, 100);
-        }
-        if let Ok(wb_auto) = self.controller.get_auto_white_balance() {
-            self.state.auto_white_balance = wb_auto;
-        }
-        if let Ok(wb) = self.controller.get_white_balance_temperature() {
-            self.state.wb_kelvin = wb.clamp(2000, 10000);
-        }
-        if let Ok(ext) = self.controller.get_extend_function_status() {
-            for (func, en) in ext {
-                match func {
-                    open_360_link_protocol::ExtendFunction::AiZoom => {
-                        self.state.ai_zoom_enabled = en
-                    }
-                    open_360_link_protocol::ExtendFunction::AllGestures => {
-                        self.state.enable_all_gestures = en
-                    }
-                    open_360_link_protocol::ExtendFunction::AutoTracking => {
-                        self.state.enable_auto_tracking = en
-                    }
-                    open_360_link_protocol::ExtendFunction::SingleTapTracking => {
-                        self.state.enable_single_tap_tracking = en
-                    }
-                    open_360_link_protocol::ExtendFunction::Hdr => self.state.hdr_enabled = en,
-                    open_360_link_protocol::ExtendFunction::HorizontalMirror => {
-                        self.state.horizontal_mirror = en
-                    }
-                    open_360_link_protocol::ExtendFunction::VerticalMirror => {
-                        self.state.vertical_mirror = en
-                    }
-                    open_360_link_protocol::ExtendFunction::VerticalMode => {
-                        self.state.vertical_resolution_mode = en
-                    }
-                    open_360_link_protocol::ExtendFunction::ForcedVertical => {
-                        self.state.forced_vertical_lock = en
-                    }
-                    open_360_link_protocol::ExtendFunction::LowResolution => {
-                        self.state.low_resolution_mode = en
-                    }
-                    open_360_link_protocol::ExtendFunction::SmartAdjustment => {
-                        self.state.smart_adjustment = en
-                    }
-                    open_360_link_protocol::ExtendFunction::StartupParams => {
-                        self.state.startup_params_enabled = en
-                    }
-                    open_360_link_protocol::ExtendFunction::UltimatePrivacyMode => {
-                        self.state.ultimate_privacy = en
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Ok(style) = self.controller.get_composition_style() {
-            self.state.composition_style = style;
-        }
-        if let Ok(speed) = self.controller.get_track_speed() {
-            self.state.track_speed = speed;
-        }
-        if let Ok(gestures) = self.controller.get_gesture_status() {
-            for (g, en) in gestures {
-                match g {
-                    open_360_link_protocol::Gesture::Ok => self.state.use_gesture_ok = en,
-                    open_360_link_protocol::Gesture::Palm => self.state.use_gesture_palm = en,
-                    open_360_link_protocol::Gesture::LShape => self.state.use_gesture_l = en,
-                    open_360_link_protocol::Gesture::VShape => self.state.use_gesture_v = en,
-                    open_360_link_protocol::Gesture::Rock => self.state.use_gesture_rock = en,
-                }
-            }
-        }
-        if let Ok(ae) = self.controller.get_auto_exposure() {
-            self.state.auto_exposure = ae;
-        }
-        if let Ok(ev) = self.controller.get_exposure_compensation() {
-            self.state.ev_compensation = ev.clamp(-3.0_f32, 3.0_f32);
-        }
-        if let Ok(iso) = self.controller.get_iso() {
-            if let Some(idx) = crate::state::ISO_LIST.iter().position(|&v| v == iso) {
-                self.state.iso_index = idx;
-            }
-        }
-        if let Ok(shutter) = self.controller.get_shutter_speed() {
-            if let Some(idx) = crate::state::SHUTTER_DENOM_LIST
-                .iter()
-                .position(|&v| v == shutter)
-            {
-                self.state.shutter_index = idx;
-            }
-        }
-        if let Ok(af) = self.controller.get_auto_focus() {
-            self.state.auto_focus = af;
-        }
-        if let Ok(focus) = self.controller.get_focus() {
-            self.state.manual_focus = focus.min(100);
-        }
-        if let Ok(pl) = self.controller.get_power_line_frequency() {
-            self.state.anti_flicker = pl;
-        }
-        if let Ok(roll) = self.controller.get_roll() {
-            self.state.roll_deg = (roll as f32 / 10.0_f32).clamp(-1.0_f32, 1.0_f32);
-        }
-        if let Ok(denoise) = self.controller.get_audio_noise_reduction() {
-            self.state.audio_denoise = denoise;
-        }
+        crate::actions::sync_state_from_controller(&mut self.state, &self.controller);
     }
 
     fn apply_saved_settings_to_hardware(&mut self) {
@@ -339,6 +213,20 @@ impl Insta360App {
         let _ = self
             .controller
             .set_audio_noise_reduction(self.state.audio_denoise);
+        if self.controller.capabilities().support_audio_capture_mode {
+            let _ = self
+                .controller
+                .set_audio_capture_mode(self.state.audio_capture_mode);
+        }
+        let _ = self.controller.set_ai_zoom(self.state.ai_zoom_enabled);
+        let _ = self
+            .controller
+            .set_composition_style(self.state.composition_style);
+        if self.controller.capabilities().support_privacy_mode {
+            let _ = self
+                .controller
+                .set_ultimate_privacy_mode(self.state.ultimate_privacy);
+        }
         let _ = self
             .controller
             .set_horizontal_mirror(self.state.horizontal_mirror);
@@ -561,6 +449,46 @@ impl Insta360App {
                         if vcam_btn.on_hover_text("Virtual Camera Settings").clicked() {
                             self.state.show_virtual_cam_pop = true;
                         }
+
+                        // Quick Hardware Privacy Sleep button (Link 2 / Link 2 Pro / Link 2C)
+                        if self.controller.capabilities().support_privacy_mode {
+                            let sleep_active = self.state.privacy_sleep;
+                            let sleep_color = if sleep_active {
+                                theme.brand_green
+                            } else {
+                                theme.text02
+                            };
+                            let sleep_label = if sleep_active {
+                                "🌙 Sleeping"
+                            } else {
+                                "🌙 Privacy"
+                            };
+                            let sleep_btn =
+                                ui.button(RichText::new(sleep_label).color(sleep_color));
+                            if sleep_btn
+                                .on_hover_text("Toggle Hardware Privacy Sleep (gimbal down)")
+                                .clicked()
+                            {
+                                let next = !sleep_active;
+                                match crate::actions::set_privacy_sleep(
+                                    &mut self.state,
+                                    &self.controller,
+                                    next,
+                                ) {
+                                    Ok(()) => self.state.show_toast(
+                                        if next {
+                                            "Privacy Sleep enabled"
+                                        } else {
+                                            "Privacy Sleep disabled"
+                                        },
+                                        false,
+                                    ),
+                                    Err(e) => self
+                                        .state
+                                        .show_toast(format!("Privacy Sleep failed: {e}"), true),
+                                }
+                            }
+                        }
                     });
                 });
             });
@@ -651,8 +579,8 @@ impl Insta360App {
                     self.set_video_mode(next);
                 }
 
-                // Small ▴ toggle for Single Tracking (0) vs Group Tracking (1) on Link 2
-                if model == CameraModel::Link2 {
+                // Small ▴ toggle for Single Tracking (0) vs Group Tracking (1) on Link 2 / Link 2 Pro
+                if caps.support_auto_track && caps.support_auto_framing {
                     let arrow_label = if self.state.default_track_mode == 0 { "Single" } else { "Group" };
                     let arrow_btn = ui.button(RichText::new("▴").size(10.0_f32));
                     if arrow_btn
@@ -1448,6 +1376,19 @@ impl Insta360App {
                                                 let _ = self.controller.set_audio_noise_reduction(
                                                     self.state.audio_denoise,
                                                 );
+                                            }
+                                            if self.controller.capabilities().support_privacy_mode {
+                                                let mut sleep = self.state.privacy_sleep;
+                                                if ui
+                                                    .checkbox(&mut sleep, "Privacy Sleep")
+                                                    .changed()
+                                                {
+                                                    let _ = crate::actions::set_privacy_sleep(
+                                                        &mut self.state,
+                                                        &self.controller,
+                                                        sleep,
+                                                    );
+                                                }
                                             }
                                         });
                                         cols[1].vertical(|ui| {

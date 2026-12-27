@@ -322,6 +322,20 @@ pub struct PersistedAppSettings {
     pub vertical_resolution_mode: bool,
     pub forced_vertical_lock: bool,
     pub low_resolution_mode: bool,
+    #[serde(default = "default_ai_zoom_enabled")]
+    pub ai_zoom_enabled: bool,
+    #[serde(default)]
+    pub composition_style: CompositionStyle,
+    #[serde(default)]
+    pub audio_capture_mode: AudioCaptureMode,
+    #[serde(default)]
+    pub ultimate_privacy: bool,
+    #[serde(default)]
+    pub preset_names: Vec<String>,
+}
+
+fn default_ai_zoom_enabled() -> bool {
+    true
 }
 
 impl PersistedAppSettings {
@@ -379,10 +393,10 @@ impl Default for CameraAppState {
             ptz_presets.push(PtzPresetSlot {
                 id: i,
                 name: format!("Preset {}", i + 1),
-                saved: i < 2,
-                pan_deg: if i == 0 { 0.0 } else { 22.0 },
-                tilt_deg: if i == 0 { 0.0 } else { -8.0 },
-                zoom_x: if i == 0 { 1.0 } else { 1.5 },
+                saved: false,
+                pan_deg: 0.0,
+                tilt_deg: 0.0,
+                zoom_x: 1.0,
                 host_x: 0.5,
                 host_y: 0.5,
                 mode: VideoMode::Normal,
@@ -464,7 +478,7 @@ impl Default for CameraAppState {
             bias_x: 0,
             bias_y: 0,
             ptz_presets,
-            active_preset_id: Some(0),
+            active_preset_id: None,
             open_more_positions: false,
 
             video_mode: VideoMode::Normal,
@@ -629,6 +643,11 @@ impl CameraAppState {
             vertical_resolution_mode: self.vertical_resolution_mode,
             forced_vertical_lock: self.forced_vertical_lock,
             low_resolution_mode: self.low_resolution_mode,
+            ai_zoom_enabled: self.ai_zoom_enabled,
+            composition_style: self.composition_style,
+            audio_capture_mode: self.audio_capture_mode,
+            ultimate_privacy: self.ultimate_privacy,
+            preset_names: self.ptz_presets.iter().map(|s| s.name.clone()).collect(),
         }
     }
 
@@ -668,5 +687,14 @@ impl CameraAppState {
             p.vertical_resolution_mode || p.format_preset.fps() > 30 || p.format_preset.is_vertical();
         self.forced_vertical_lock = p.forced_vertical_lock;
         self.low_resolution_mode = p.low_resolution_mode;
+        self.ai_zoom_enabled = p.ai_zoom_enabled;
+        self.composition_style = p.composition_style;
+        self.audio_capture_mode = p.audio_capture_mode;
+        self.ultimate_privacy = p.ultimate_privacy;
+        for (slot, name) in self.ptz_presets.iter_mut().zip(p.preset_names.iter()) {
+            if !name.trim().is_empty() {
+                slot.name = name.clone();
+            }
+        }
     }
 }

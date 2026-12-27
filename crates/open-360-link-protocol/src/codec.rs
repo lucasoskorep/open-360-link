@@ -590,11 +590,14 @@ pub fn encode_set_privacy_mode(enable: bool) -> [u8; 4] {
 }
 
 pub fn decode_privacy_mode(data: &[u8]) -> Result<(i32, bool), CodecError> {
-    if data.len() < 2 {
+    if data.is_empty() {
         return Err(CodecError::PayloadTooShort {
-            expected: 2,
-            actual: data.len(),
+            expected: 1,
+            actual: 0,
         });
+    }
+    if data.len() == 1 {
+        return Ok((0, data[0] != 0));
     }
     Ok((data[0] as i32, data[1] != 0))
 }
@@ -722,5 +725,13 @@ mod tests {
         assert_eq!(info.device_name, "Insta360 Link 2");
         assert_eq!(info.firmware_version, "v2.5.8.8_build1");
         assert_eq!(info.serial_number, "INK2A240912345");
+    }
+
+    #[test]
+    fn test_privacy_mode_single_byte_hardware_decode() {
+        assert_eq!(decode_privacy_mode(&[1]).unwrap(), (0, true));
+        assert_eq!(decode_privacy_mode(&[0]).unwrap(), (0, false));
+        assert_eq!(decode_privacy_mode(&[2, 1, 0, 0]).unwrap(), (2, true));
+        assert_eq!(decode_privacy_mode(&[2, 0, 0, 0]).unwrap(), (2, false));
     }
 }
