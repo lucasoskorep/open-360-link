@@ -573,3 +573,36 @@ async fn test_server_full_integration_flow() {
     assert!(snapshot.privacy_mode);
     assert!(snapshot.horizontal_correction);
 }
+
+#[tokio::test]
+async fn test_post_api_tracking_ai_zoom_and_reconnect() {
+    let addr = start_test_server(CameraModel::Puc3Gimbal(
+        open_360_link_protocol::pids::PUC3_GIMBAL_B,
+    ))
+    .await;
+
+    // 1. Toggle AI Zoom & Composition Style via /api/tracking
+    let (status, _, body) = send_http_json(
+        addr,
+        "POST",
+        "/api/tracking",
+        r#"{"ai_zoom": true, "composition_style": "Head"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snapshot: CameraStateSnapshot = serde_json::from_str(&body).unwrap();
+    let ai_zoom = snapshot
+        .extend_functions
+        .iter()
+        .find(|(f, _)| *f == ExtendFunction::AiZoom)
+        .map(|(_, en)| *en);
+    assert_eq!(ai_zoom, Some(true));
+    assert_eq!(snapshot.composition_style, CompositionStyle::Head);
+
+    // 2. POST /api/reconnect returns 200 OK with snapshot metadata
+    let (status, _, body) = send_http_json(addr, "POST", "/api/reconnect", r#"{}"#).await;
+    assert_eq!(status, 200, "POST /api/reconnect should return 200 OK");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v.get("is_mock").and_then(|b| b.as_bool()).is_some());
+    assert!(v.get("snapshot").is_some());
+}

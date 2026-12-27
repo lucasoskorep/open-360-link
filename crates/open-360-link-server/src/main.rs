@@ -28,6 +28,8 @@ pub enum MockModelArg {
     Link,
     #[value(name = "link2")]
     Link2,
+    #[value(name = "link2pro", alias = "link2-pro")]
+    Link2Pro,
     #[value(name = "link2c")]
     Link2c,
 }
@@ -37,6 +39,9 @@ impl From<MockModelArg> for CameraModel {
         match val {
             MockModelArg::Link => CameraModel::Link,
             MockModelArg::Link2 => CameraModel::Link2,
+            MockModelArg::Link2Pro => {
+                CameraModel::Puc3Gimbal(open_360_link_protocol::pids::PUC3_GIMBAL_B)
+            }
             MockModelArg::Link2c => CameraModel::Link2C,
         }
     }

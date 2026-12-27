@@ -281,6 +281,7 @@ pub struct ImageRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrackingRequest {
+    pub ai_zoom: Option<bool>,
     pub track_speed: Option<TrackSpeed>,
     pub composition_style: Option<CompositionStyle>,
     pub all_gestures: Option<bool>,
@@ -328,6 +329,14 @@ pub enum WsClientMessage {
 pub struct CamerasResponse {
     pub active: DiscoveredCamera,
     pub connected: Vec<DiscoveredCamera>,
+}
+
+/// Response payload for `POST /api/reconnect`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconnectResponse {
+    pub reconnected: bool,
+    pub is_mock: bool,
+    pub snapshot: CameraStateSnapshot,
 }
 
 // ============================================================================
@@ -462,6 +471,9 @@ pub fn apply_tracking<T: UvcControlTransport>(
     ctrl: &Insta360CameraController<T>,
     req: &TrackingRequest,
 ) {
+    if let Some(ai_zoom) = req.ai_zoom {
+        let _ = ctrl.set_ai_zoom(ai_zoom);
+    }
     if let Some(speed) = req.track_speed {
         let _ = ctrl.set_track_speed(speed);
     }
@@ -615,6 +627,24 @@ async fn system_handler(
     Json(capture_snapshot(&ctrl))
 }
 
+async fn reconnect_handler(State(state): State<AppState>) -> Json<ReconnectResponse> {
+    let mut ctrl = state.lock().unwrap_or_else(|p| p.into_inner());
+    let reconnected = match NusbTransport::open_first() {
+        Ok(usb) => {
+            *ctrl = Insta360CameraController::new(ServerTransport::Usb(usb));
+            true
+        }
+        Err(_) => false,
+    };
+    let is_mock = ctrl.transport().is_mock();
+    let snapshot = capture_snapshot(&ctrl);
+    Json(ReconnectResponse {
+        reconnected,
+        is_mock,
+        snapshot,
+    })
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -701,6 +731,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/api/tracking", post(tracking_handler))
         .route("/api/audio", post(audio_handler))
         .route("/api/system", post(system_handler))
+        .route("/api/reconnect", post(reconnect_handler))
         .route("/ws", get(ws_handler))
         .layer(cors)
         .with_state(state)
