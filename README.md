@@ -156,13 +156,21 @@ Launch the native cross-platform GUI (automatically connects to a physical Insta
 cargo run -p open-360-link-gui
 ```
 
+### 4. macOS Native SwiftUI Menu Bar App & `.app` Packaging
+
+Build, bundle, and ad-hoc sign both `Open 360 Link.app` (desktop GUI) and `Open 360 Link Menu Bar.app` (native SwiftUI `MenuBarExtra` with embedded `open-360-link-server`):
+
+```bash
+./scripts/build-macos-apps.sh --install
+```
+
 ---
 
 ## Roadmap / TODO
 
-- [ ] **PTZ Gimbal Presets**: Save, recall, rename, and delete up to 6 hardware gimbal preset positions (`XU1 0x0e` / `0x11` & `0x1a`) with live thumbnail preview cards in the right sidebar.
-- [ ] **Privacy Mode / Sleep Mode**: Hardware privacy sleep toggle (`XU2 0x0f`) and Mute in Privacy Mode (`XU1 0x1b` `UltimatePrivacyMode` bit 11) with gimbal-down standby synchronization.
-- [ ] **Smart Composition**: AI Zoom (`XU1 0x1b` bit 0) and Head / Half Body / Whole Body / Custom composition framing (`XU1 0x13` & `0x18`) during AI Tracking.
+- [x] **PTZ Gimbal Presets**: Save, recall, rename, and delete up to 6 hardware gimbal preset positions (`XU1 0x0e` / `0x11` & `0x1a`) with live thumbnail preview cards in the right sidebar.
+- [x] **Privacy Mode / Sleep Mode**: Hardware privacy sleep toggle (`XU2 0x0f`) and Mute in Privacy Mode (`XU1 0x1b` `UltimatePrivacyMode` bit 11) with gimbal-down standby synchronization.
+- [x] **Smart Composition**: AI Zoom (`XU1 0x1b` bit 0) and Head / Half Body / Whole Body / Custom composition framing (`XU1 0x13` & `0x18`) during AI Tracking.
 
 ---
 

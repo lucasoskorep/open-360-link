@@ -1,5 +1,6 @@
 /target/
 /dist/
+/macos/Open360LinkMenuBar/.build/
 .DS_Store
 *.log
 *.swp
