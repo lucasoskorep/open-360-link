@@ -550,4 +550,37 @@ final class VideoEngineTests: XCTestCase {
         XCTAssertGreaterThan(hairAlpha, 0.55, "Hair wisp within 14px of Vision edge should be preserved (got \(hairAlpha))")
         XCTAssertLessThan(bgObjAlpha, 0.05, "Disconnected background object 44px away should be suppressed (got \(bgObjAlpha))")
     }
+
+    func testHybridBackendConcurrentAndCachedCadenceEndToEnd() throws {
+        guard MattingEngineChoice.rvm960x540.isAvailable else {
+            throw XCTSkip("RVM 960x540 model not found in ModelLocator paths")
+        }
+
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let cfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .hybridRVMVision,
+            backgroundStyle: .gaussianBlur,
+            blurIntensity: 0.72,
+            comparisonMode: .processed
+        )
+
+        for idx in 0..<4 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            let out = try pipeline.processPixelBuffer(pb, config: cfg, presentationTime: CMTime(value: Int64(idx), timescale: 30))
+            let alphaTex = try XCTUnwrap(out.alphaTextureA, "Frame \(idx) missing alphaTextureA")
+            XCTAssertNotNil(out.pixelBuffer, "Frame \(idx) missing output pixelBuffer")
+            let vals = QualityMetrics.extractSingleChannel(from: alphaTex)
+            XCTAssertTrue(vals.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Frame \(idx) alpha out of [0,1]")
+        }
+
+        pipeline.resetState()
+        let pb5 = try gen.makeFrame(frameIndex: 4)
+        let out5 = try pipeline.processPixelBuffer(pb5, config: cfg, presentationTime: CMTime(value: 4, timescale: 30))
+        let alphaTex5 = try XCTUnwrap(out5.alphaTextureA, "Post-reset frame missing alphaTextureA")
+        XCTAssertNotNil(out5.pixelBuffer, "Post-reset frame missing output pixelBuffer")
+        let vals5 = QualityMetrics.extractSingleChannel(from: alphaTex5)
+        XCTAssertTrue(vals5.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 }, "Post-reset frame alpha out of [0,1]")
+    }
 }

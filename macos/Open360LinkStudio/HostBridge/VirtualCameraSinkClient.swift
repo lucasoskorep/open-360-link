@@ -93,39 +93,69 @@ public final class VirtualCameraSinkClient: VideoFrameSink, @unchecked Sendable 
     public func setEnabled(_ enabled: Bool) {
         lock.lock()
         isOutputEnabled = enabled
-        let currentStatus = _status
         lock.unlock()
 
         if enabled {
-            if !currentStatus.isAvailable {
-                refresh()
-            } else {
-                updateStatus(.streaming)
-            }
+            refresh()
         } else {
-            lock.lock()
-            pendingFrame = nil
-            lock.unlock()
-            if currentStatus == .streaming {
-                updateStatus(.ready)
+            stopStreamLocked()
+            if let foundDeviceID = Self.findDeviceID(named: Self.deviceName) {
+                if let foundStreamID = Self.findSinkStreamID(deviceID: foundDeviceID, preferredName: Self.sinkStreamName) {
+                    lock.lock()
+                    deviceID = foundDeviceID
+                    sinkStreamID = foundStreamID
+                    isStreamStarted = false
+                    lock.unlock()
+                    updateStatus(.ready)
+                } else {
+                    updateStatus(.waitingForExtension)
+                }
+            } else {
+                updateStatus(.disconnected)
             }
         }
     }
 
-    /// Re-discovers the virtual camera device and sink stream, acquiring its `CMSimpleQueue`
-    /// and starting the sink stream if available.
+    /// Re-discovers the virtual camera device and sink stream. Opens the CMIO sink stream
+    /// lazily only when output is enabled so idle Studio never hogs the extension sink queue.
     @discardableResult
     public func refresh() -> Bool {
-        stopStreamLocked()
-
         guard let foundDeviceID = Self.findDeviceID(named: Self.deviceName) else {
+            stopStreamLocked()
             updateStatus(.disconnected)
             return false
         }
         guard let foundStreamID = Self.findSinkStreamID(deviceID: foundDeviceID, preferredName: Self.sinkStreamName) else {
+            stopStreamLocked()
             updateStatus(.waitingForExtension)
             return false
         }
+
+        lock.lock()
+        let enabled = isOutputEnabled
+        let alreadyActive = isStreamStarted && deviceID == foundDeviceID && sinkStreamID == foundStreamID
+        lock.unlock()
+
+        if enabled {
+            if alreadyActive {
+                updateStatus(.streaming)
+                return true
+            }
+            return startSinkStream(deviceID: foundDeviceID, streamID: foundStreamID)
+        } else {
+            stopStreamLocked()
+            lock.lock()
+            deviceID = foundDeviceID
+            sinkStreamID = foundStreamID
+            isStreamStarted = false
+            lock.unlock()
+            updateStatus(.ready)
+            return true
+        }
+    }
+
+    private func startSinkStream(deviceID foundDeviceID: CMIOObjectID, streamID foundStreamID: CMIOStreamID) -> Bool {
+        stopStreamLocked()
 
         let retainedSelf = Unmanaged.passRetained(self).toOpaque()
         var unmanagedQueue: Unmanaged<CMSimpleQueue>?

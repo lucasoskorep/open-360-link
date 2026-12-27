@@ -467,24 +467,37 @@ public final class CoreMLRVMBackend: MattingBackend {
 
 // MARK: - Hybrid RVM x Vision Backend
 
+private struct UncheckedSendable<T>: @unchecked Sendable {
+    let value: T
+}
+
 /// Intersects `CoreMLRVMBackend` (`960x540`) fine hair/glasses edges with a dilated
 /// `VisionPersonMattingBackend` (`.balanced`) person gate so disconnected background
 /// objects (e.g., hanging clothing) are suppressed without clipping fine subject fringes.
+/// Runs Vision concurrently with RVM on a cached N-frame cadence (default: every 2 frames)
+/// to reach 30+ FPS on Apple Silicon.
 public final class HybridRVMVisionBackend: MattingBackend {
     public let name = "Hybrid R×V"
+    public let visionUpdateInterval: Int
 
     private let rvm: CoreMLRVMBackend
     private let vision: VisionPersonMattingBackend
     private let fusionPipeline: MTLComputePipelineState
+    private let visionQueue = DispatchQueue(label: "com.open360link.hybrid.vision", qos: .userInteractive)
     private var outputTexture: MTLTexture?
+    private var cachedVisionTexture: MTLTexture?
+    private var frameCounter: Int = 0
+    private var lastSourceDims: (Int, Int) = (0, 0)
 
     public init(
         fusionPipeline: MTLComputePipelineState,
-        customRVMModelURL: URL? = nil
+        customRVMModelURL: URL? = nil,
+        visionUpdateInterval: Int = 2
     ) {
         self.rvm = CoreMLRVMBackend(variant: .rvm960x540, customModelURL: customRVMModelURL)
         self.vision = VisionPersonMattingBackend(qualityLevel: .balanced)
         self.fusionPipeline = fusionPipeline
+        self.visionUpdateInterval = max(1, visionUpdateInterval)
     }
 
     public var isAvailable: Bool {
@@ -494,6 +507,9 @@ public final class HybridRVMVisionBackend: MattingBackend {
     public func reset() {
         rvm.reset()
         vision.reset()
+        frameCounter = 0
+        cachedVisionTexture = nil
+        lastSourceDims = (0, 0)
     }
 
     public func computeAlpha(
@@ -502,11 +518,96 @@ public final class HybridRVMVisionBackend: MattingBackend {
         device: MTLDevice
     ) throws -> (texture: MTLTexture, elapsedMs: Double) {
         let start = CFAbsoluteTimeGetCurrent()
-        let rvmRes = try rvm.computeAlpha(sourcePixelBuffer: sourcePixelBuffer, commandQueue: commandQueue, device: device)
-        let visionRes = try vision.computeAlpha(sourcePixelBuffer: sourcePixelBuffer, commandQueue: commandQueue, device: device)
+        let dims = (CVPixelBufferGetWidth(sourcePixelBuffer), CVPixelBufferGetHeight(sourcePixelBuffer))
+        if lastSourceDims != dims {
+            cachedVisionTexture = nil
+            frameCounter = 0
+            lastSourceDims = dims
+        }
 
-        let w = rvmRes.texture.width
-        let h = rvmRes.texture.height
+        let shouldRunVision = (cachedVisionTexture == nil) || (frameCounter % visionUpdateInterval == 0)
+        frameCounter += 1
+
+        let rvmTex: MTLTexture
+        let visionTex: MTLTexture
+
+        if shouldRunVision {
+            let group = DispatchGroup()
+            let boxPB = UncheckedSendable(value: sourcePixelBuffer)
+            let boxQueue = UncheckedSendable(value: commandQueue)
+            let boxDevice = UncheckedSendable(value: device)
+            let boxVision = UncheckedSendable(value: vision)
+            let resultLock = NSLock()
+            var visionResult: Result<MTLTexture, Error>?
+
+            group.enter()
+            visionQueue.async {
+                let res: Result<MTLTexture, Error>
+                do {
+                    let vRes = try boxVision.value.computeAlpha(
+                        sourcePixelBuffer: boxPB.value,
+                        commandQueue: boxQueue.value,
+                        device: boxDevice.value
+                    )
+                    res = .success(vRes.texture)
+                } catch {
+                    res = .failure(error)
+                }
+                resultLock.lock()
+                visionResult = res
+                resultLock.unlock()
+                group.leave()
+            }
+
+            var rvmError: Error?
+            var localRvmTex: MTLTexture?
+            do {
+                localRvmTex = try rvm.computeAlpha(
+                    sourcePixelBuffer: sourcePixelBuffer,
+                    commandQueue: commandQueue,
+                    device: device
+                ).texture
+            } catch {
+                rvmError = error
+            }
+
+            group.wait()
+
+            if let rvmError {
+                throw rvmError
+            }
+            guard let resolvedRvmTex = localRvmTex else {
+                throw VideoEngineError.modelInferenceFailed("Hybrid R×V RVM branch produced no texture")
+            }
+
+            resultLock.lock()
+            let resolvedVisionResult = visionResult
+            resultLock.unlock()
+
+            switch resolvedVisionResult {
+            case .success(let tex):
+                cachedVisionTexture = tex
+                visionTex = tex
+            case .failure(let err):
+                throw err
+            case .none:
+                throw VideoEngineError.modelInferenceFailed("Hybrid R×V Vision branch produced no result")
+            }
+            rvmTex = resolvedRvmTex
+        } else {
+            rvmTex = try rvm.computeAlpha(
+                sourcePixelBuffer: sourcePixelBuffer,
+                commandQueue: commandQueue,
+                device: device
+            ).texture
+            guard let cached = cachedVisionTexture else {
+                throw VideoEngineError.modelInferenceFailed("Hybrid R×V cached Vision texture missing")
+            }
+            visionTex = cached
+        }
+
+        let w = rvmTex.width
+        let h = rvmTex.height
         let outTex: MTLTexture
         if let existing = outputTexture, existing.width == w, existing.height == h, existing.pixelFormat == .r16Float {
             outTex = existing
@@ -532,14 +633,14 @@ public final class HybridRVMVisionBackend: MattingBackend {
         }
 
         var params = HybridFuseParams(
-            dilateRadiusPx: 14,
+            dilateRadiusPx: 16,
             gateLow: 0.10,
             gateHigh: 0.45,
             interiorRescue: 0.95
         )
         enc.setComputePipelineState(fusionPipeline)
-        enc.setTexture(rvmRes.texture, index: 0)
-        enc.setTexture(visionRes.texture, index: 1)
+        enc.setTexture(rvmTex, index: 0)
+        enc.setTexture(visionTex, index: 1)
         enc.setTexture(outTex, index: 2)
         enc.setBytes(&params, length: MemoryLayout<HybridFuseParams>.stride, index: 0)
         let tw = min(16, max(1, fusionPipeline.threadExecutionWidth))

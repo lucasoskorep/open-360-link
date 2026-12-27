@@ -279,6 +279,15 @@ else
   echo "WARNING: $AB_BIN not found; skipping CLI install." >&2
 fi
 
+SERVER_REL_BIN="$REPO_ROOT/target/release/open-360-link-server"
+if [[ -f "$SERVER_REL_BIN" ]]; then
+  SERVER_SHARE="$HOME/.local/share/open-360-link"
+  mkdir -p "$SERVER_SHARE" "$HOME/.local/bin"
+  install -m 755 "$SERVER_REL_BIN" "$SERVER_SHARE/open-360-link-server"
+  ln -sf "$SERVER_SHARE/open-360-link-server" "$HOME/.local/bin/open-360-link-server"
+  echo "    Installed $HOME/.local/bin/open-360-link-server (-> $SERVER_SHARE/open-360-link-server)"
+fi
+
 echo "==> Built bundles:"
 echo "  - $STUDIO_APP ($( [[ $USED_XCODE_SIGNED -eq 1 ]] && echo 'Team-signed + CameraExtension' || echo 'SwiftPM ad-hoc fallback' ))"
 echo "  - $GUI_APP"
