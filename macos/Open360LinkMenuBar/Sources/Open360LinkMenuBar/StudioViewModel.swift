@@ -1,0 +1,664 @@
+import AppKit
+import AVFoundation
+import Combine
+import CoreGraphics
+import CoreMedia
+import CoreText
+import CoreVideo
+import Foundation
+import ImageIO
+import Metal
+import Open360LinkVideoEngine
+import UniformTypeIdentifiers
+
+/// Transfers a single non-Sendable CoreVideo/Metal reference across a serialized queue boundary.
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// Thread-safe snapshot of runtime settings read on the serial video processing queue.
+private final class StudioRuntimeState: @unchecked Sendable {
+    private let lock = NSLock()
+    var config: VideoPipelineConfig = .default
+    var sink: (any VideoFrameSink)?
+    var sinkEnabled: Bool = false
+    var recorder: VideoToolboxRecorder?
+    var recordingStartPTS: CMTime?
+    var isProcessingFrame: Bool = false
+    var lastTelemetryPublish: CFAbsoluteTime = 0
+    var lastInputPixelBuffer: CVPixelBuffer?
+    var lastOutputPixelBuffer: CVPixelBuffer?
+    var lastOutputTexture: MTLTexture?
+    var lastTelemetry: FrameTelemetry = .init()
+
+    func withLock<T>(_ body: (StudioRuntimeState) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(self)
+    }
+}
+
+@MainActor
+public final class StudioViewModel: ObservableObject {
+    public static let syntheticSourceID = "__synthetic_stress_test__"
+
+    @Published public var config: VideoPipelineConfig = .default {
+        didSet {
+            runtime.withLock { $0.config = config }
+        }
+    }
+    @Published public var telemetry: FrameTelemetry = .init()
+    @Published public var isRunning: Bool = false
+    @Published public var isRecording: Bool = false
+    @Published public var isExportingABPack: Bool = false
+    @Published public var recordingCodec: VideoCodecChoice = .hevc
+    @Published public var recordingURL: URL?
+    @Published public var statusMessage: String?
+    @Published public var errorMessage: String?
+    @Published public var availableDevices: [AVCaptureDevice] = []
+    @Published public var selectedSourceID: String = StudioViewModel.syntheticSourceID
+    @Published public var lastSnapshotURL: URL?
+    @Published public var lastABPackURL: URL?
+
+    public let frameBuffer = PreviewFrameBuffer()
+
+    private let captureEngine = CaptureSessionEngine()
+    private let processingQueue = DispatchQueue(label: "com.open360link.studio.processing", qos: .userInteractive)
+    private let runtime = StudioRuntimeState()
+    private var pipeline: MetalVideoPipeline?
+    private var syntheticTimer: DispatchSourceTimer?
+    private var syntheticFrameIndex: Int = 0
+    private var cancellables: Set<AnyCancellable> = []
+    private var statusTask: Task<Void, Never>?
+
+    public init() {
+        runtime.withLock { $0.config = config }
+        refreshDevices()
+
+        let preferred = CaptureSessionEngine.pickPreferredDevice(from: availableDevices)
+        selectedSourceID = preferred?.uniqueID ?? Self.syntheticSourceID
+
+        // Mirror StudioHostBridge virtual camera sink into thread-safe runtime state
+        let bridge = StudioHostBridge.shared
+        runtime.withLock {
+            $0.sink = bridge.videoFrameSink
+            $0.sinkEnabled = bridge.virtualCameraEnabled
+        }
+        bridge.$virtualCameraEnabled
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                let sink = StudioHostBridge.shared.videoFrameSink
+                self.runtime.withLock {
+                    $0.sinkEnabled = enabled
+                    $0.sink = sink
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    public func refreshDevices() {
+        let devices = CaptureSessionEngine.discoverVideoDevices()
+        availableDevices = devices
+        if selectedSourceID != Self.syntheticSourceID && !devices.contains(where: { $0.uniqueID == selectedSourceID }) {
+            selectedSourceID = CaptureSessionEngine.pickPreferredDevice(from: devices)?.uniqueID ?? Self.syntheticSourceID
+        }
+    }
+
+    public var activeSourceDisplayName: String {
+        if selectedSourceID == Self.syntheticSourceID {
+            return "Synthetic Stress Test"
+        }
+        return availableDevices.first(where: { $0.uniqueID == selectedSourceID })?.localizedName ?? "Camera"
+    }
+
+    // MARK: - Capture Lifecycle
+
+    public func toggleCapture() {
+        if isRunning {
+            stopCapture()
+        } else {
+            startCapture()
+        }
+    }
+
+    public func startCapture() {
+        stopCapture()
+        errorMessage = nil
+
+        do {
+            if pipeline == nil {
+                pipeline = try MetalVideoPipeline()
+            }
+        } catch {
+            errorMessage = "Metal pipeline init failed: \(error.localizedDescription)"
+            return
+        }
+
+        guard let activePipeline = pipeline else { return }
+        activePipeline.resetState()
+
+        if selectedSourceID == Self.syntheticSourceID {
+            startSyntheticFeed(pipeline: activePipeline)
+            return
+        }
+
+        guard let device = availableDevices.first(where: { $0.uniqueID == selectedSourceID }) else {
+            errorMessage = "Selected camera not found. Switching to Synthetic Stress Test."
+            selectedSourceID = Self.syntheticSourceID
+            startSyntheticFeed(pipeline: activePipeline)
+            return
+        }
+
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        switch authStatus {
+        case .authorized:
+            beginLiveCapture(device: device, pipeline: activePipeline)
+        case .notDetermined:
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if granted {
+                    self.beginLiveCapture(device: device, pipeline: activePipeline)
+                } else {
+                    self.errorMessage = "Camera permission denied. Grant access in System Settings or pick Synthetic Stress Test."
+                }
+            }
+        case .denied, .restricted:
+            errorMessage = "Camera permission denied. Grant access in System Settings or pick Synthetic Stress Test."
+        @unknown default:
+            errorMessage = "Unknown camera authorization status."
+        }
+    }
+
+    public func stopCapture() {
+        syntheticTimer?.cancel()
+        syntheticTimer = nil
+        captureEngine.onFrame = nil
+        captureEngine.stop()
+        if isRecording {
+            stopRecording()
+        }
+        isRunning = false
+    }
+
+    public func restartCaptureIfRunning() {
+        guard isRunning else { return }
+        startCapture()
+    }
+
+    public func useSyntheticFeedAndStart() {
+        selectedSourceID = Self.syntheticSourceID
+        startCapture()
+    }
+
+    private func beginLiveCapture(device: AVCaptureDevice, pipeline: MetalVideoPipeline) {
+        let profile = config.captureProfile
+        let wirePref = config.wireFormatPreference
+
+        captureEngine.onFrame = { [weak self] pb, pts, _ in
+            self?.enqueueFrame(pixelBuffer: pb, presentationTime: pts, pipeline: pipeline)
+        }
+
+        do {
+            try captureEngine.start(device: device, profile: profile, wirePreference: wirePref)
+            isRunning = true
+            showStatus("Capturing \(device.localizedName) (\(captureEngine.activeWireCodecName))")
+        } catch {
+            errorMessage = "\(error.localizedDescription) — you can also run Synthetic Stress Test."
+            isRunning = false
+        }
+    }
+
+    private func startSyntheticFeed(pipeline: MetalVideoPipeline) {
+        let generator = SyntheticFrameGenerator(width: 1280, height: 720)
+        syntheticFrameIndex = 0
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.open360link.studio.synthetic", qos: .userInteractive))
+        let interval = DispatchTimeInterval.milliseconds(33) // ~30 fps
+        timer.schedule(deadline: .now(), repeating: interval)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let idx = self.syntheticFrameIndex
+            self.syntheticFrameIndex &+= 1
+            guard let pb = try? generator.makeFrame(frameIndex: idx) else { return }
+            let pts = CMTime(value: Int64(idx), timescale: 30)
+            self.enqueueFrame(pixelBuffer: pb, presentationTime: pts, pipeline: pipeline)
+        }
+        syntheticTimer = timer
+        isRunning = true
+        timer.resume()
+        showStatus("Running Synthetic Stress Test (1280×720)")
+    }
+
+    private func enqueueFrame(pixelBuffer: CVPixelBuffer, presentationTime: CMTime, pipeline: MetalVideoPipeline) {
+        let shouldProcess = runtime.withLock { state -> Bool in
+            if state.isProcessingFrame {
+                return false
+            }
+            state.isProcessingFrame = true
+            return true
+        }
+        guard shouldProcess else { return }
+
+        let boxedPipeline = UncheckedSendableBox(value: pipeline)
+        let boxedBuffer = UncheckedSendableBox(value: pixelBuffer)
+
+        processingQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.runtime.withLock { $0.isProcessingFrame = false }
+            }
+
+            let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, VideoToolboxRecorder?) in
+                let sink = state.sinkEnabled ? state.sink : nil
+                return (state.config, sink, state.recorder)
+            }
+
+            do {
+                let output = try boxedPipeline.value.processPixelBuffer(
+                    boxedBuffer.value,
+                    config: snapshot.0,
+                    presentationTime: presentationTime,
+                    sink: snapshot.1
+                )
+
+                self.frameBuffer.publish(texture: output.texture, commandQueue: boxedPipeline.value.commandQueue)
+
+                let now = CFAbsoluteTimeGetCurrent()
+                let shouldPublishTelemetry = self.runtime.withLock { state -> Bool in
+                    state.lastInputPixelBuffer = boxedBuffer.value
+                    state.lastOutputPixelBuffer = output.pixelBuffer
+                    state.lastOutputTexture = output.texture
+                    state.lastTelemetry = output.telemetry
+                    if now - state.lastTelemetryPublish >= 0.12 {
+                        state.lastTelemetryPublish = now
+                        return true
+                    }
+                    return false
+                }
+
+                if let recorder = snapshot.2, let outPB = output.pixelBuffer {
+                    let recPTS: CMTime = self.runtime.withLock { state in
+                        if let start = state.recordingStartPTS {
+                            return CMTimeSubtract(presentationTime, start)
+                        }
+                        state.recordingStartPTS = presentationTime
+                        return .zero
+                    }
+                    try? recorder.append(outPB, presentationTime: recPTS)
+                }
+
+                if shouldPublishTelemetry {
+                    let tel = output.telemetry
+                    Task { @MainActor [weak self] in
+                        self?.telemetry = tel
+                    }
+                }
+            } catch {
+                let msg = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.errorMessage = msg
+                }
+            }
+        }
+    }
+
+    // MARK: - Recording
+
+    public func toggleRecording() {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    public func startRecording() {
+        guard !isRecording else { return }
+        let fm = FileManager.default
+        let moviesDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Movies/Open360Link-Studio", isDirectory: true)
+        do {
+            try fm.createDirectory(at: moviesDir, withIntermediateDirectories: true)
+            let url = moviesDir.appendingPathComponent("open360-\(Self.timestampSlug()).mp4")
+            let dims = runtime.withLock { state -> (Int, Int) in
+                if let pb = state.lastOutputPixelBuffer {
+                    return (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+                }
+                return (config.captureProfile.outputWidth, config.captureProfile.outputHeight)
+            }
+            let fps = max(15.0, min(60.0, config.captureProfile.targetFPS))
+            let bitrate = dims.0 >= 3840 ? 28_000_000 : 14_000_000
+            let recorder = VideoToolboxRecorder(
+                outputURL: url,
+                width: dims.0,
+                height: dims.1,
+                codec: recordingCodec,
+                bitrate: bitrate,
+                fps: fps
+            )
+            try recorder.start(realTime: true)
+            runtime.withLock {
+                $0.recorder = recorder
+                $0.recordingStartPTS = nil
+            }
+            recordingURL = url
+            isRecording = true
+            showStatus("Recording \(recordingCodec.rawValue.uppercased()) to \(url.lastPathComponent)")
+        } catch {
+            errorMessage = "Recording failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func stopRecording() {
+        guard let recorder = runtime.withLock({ state -> VideoToolboxRecorder? in
+            let r = state.recorder
+            state.recorder = nil
+            state.recordingStartPTS = nil
+            return r
+        }) else {
+            isRecording = false
+            return
+        }
+        isRecording = false
+        let savedURL = recordingURL
+        Task {
+            do {
+                try await recorder.finish()
+                if let savedURL {
+                    showStatus("Saved \(savedURL.lastPathComponent)")
+                }
+            } catch {
+                errorMessage = "Finalize recording failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Snapshots & A/B Pack
+
+    public func captureSnapshot() {
+        let captured = runtime.withLock { state -> (CVPixelBuffer?, MTLTexture?) in
+            (state.lastOutputPixelBuffer, state.lastOutputTexture)
+        }
+        guard captured.0 != nil || captured.1 != nil else {
+            errorMessage = "No frame available yet. Start preview first."
+            return
+        }
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Pictures/Open360Link-Studio", isDirectory: true)
+        let outURL = dir.appendingPathComponent("snapshot-\(Self.timestampSlug()).png")
+        do {
+            if let pb = captured.0 {
+                try SnapshotExporter.savePNG(pixelBuffer: pb, to: outURL)
+            } else if let tex = captured.1 {
+                try SnapshotExporter.saveTexturePNG(texture: tex, to: outURL)
+            }
+            lastSnapshotURL = outURL
+            showStatus("Saved \(outURL.lastPathComponent)")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Exports `raw.png`, `model_a.png`, `model_b.png`, `alpha_a.png`, `alpha_b.png`, and `contact_sheet.png`.
+    public func captureABSnapshotPack() {
+        guard !isExportingABPack else { return }
+        isExportingABPack = true
+        errorMessage = nil
+
+        let currentConfig = config
+        let boxedSourcePB = UncheckedSendableBox(value: runtime.withLock { $0.lastInputPixelBuffer })
+        let outDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Pictures/Open360Link-AB/\(Self.timestampSlug())", isDirectory: true)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+                let framePB: CVPixelBuffer
+                if let existing = boxedSourcePB.value {
+                    framePB = existing
+                } else {
+                    let gen = SyntheticFrameGenerator(width: 1280, height: 720)
+                    framePB = try gen.makeFrame(frameIndex: 0)
+                }
+
+                let packPipeline = try MetalVideoPipeline()
+                let modelA = currentConfig.primaryMattingEngine
+                let modelB: MattingEngineChoice = currentConfig.secondaryMattingEngine != .off
+                    ? currentConfig.secondaryMattingEngine
+                    : (modelA == .visionBalanced ? .visionFast : .visionBalanced)
+
+                var cfgA = currentConfig
+                cfgA.primaryMattingEngine = modelA
+                cfgA.secondaryMattingEngine = .off
+                cfgA.comparisonMode = .processed
+                if cfgA.backgroundStyle == .none {
+                    cfgA.backgroundStyle = .gaussianBlur
+                }
+
+                var cfgB = currentConfig
+                cfgB.primaryMattingEngine = modelB
+                cfgB.secondaryMattingEngine = .off
+                cfgB.comparisonMode = .processed
+                if cfgB.backgroundStyle == .none {
+                    cfgB.backgroundStyle = .gaussianBlur
+                }
+
+                let outA = try packPipeline.processPixelBuffer(framePB, config: cfgA, presentationTime: .zero)
+                packPipeline.resetState()
+                let outB = try packPipeline.processPixelBuffer(framePB, config: cfgB, presentationTime: .zero)
+
+                let rawURL = outDir.appendingPathComponent("raw.png")
+                let modelAURL = outDir.appendingPathComponent("model_a.png")
+                let modelBURL = outDir.appendingPathComponent("model_b.png")
+                let alphaAURL = outDir.appendingPathComponent("alpha_a.png")
+                let alphaBURL = outDir.appendingPathComponent("alpha_b.png")
+                let sheetURL = outDir.appendingPathComponent("contact_sheet.png")
+
+                try SnapshotExporter.saveTexturePNG(texture: outA.rawTexture, to: rawURL)
+                try SnapshotExporter.saveTexturePNG(texture: outA.texture, to: modelAURL)
+                try SnapshotExporter.saveTexturePNG(texture: outB.texture, to: modelBURL)
+                try SnapshotExporter.saveTexturePNG(texture: outA.alphaTextureA ?? outA.rawTexture, to: alphaAURL)
+                try SnapshotExporter.saveTexturePNG(texture: outB.alphaTextureA ?? outB.rawTexture, to: alphaBURL)
+
+                let rawCG = Self.cgImage(from: outA.rawTexture)
+                let aCG = Self.cgImage(from: outA.texture)
+                let bCG = Self.cgImage(from: outB.texture)
+                let alphaACG = outA.alphaTextureA.flatMap { Self.cgImage(from: $0) }
+                let alphaBCG = outB.alphaTextureA.flatMap { Self.cgImage(from: $0) }
+
+                let tiles: [(String, CGImage?)] = [
+                    ("Raw Input (\(outA.telemetry.wireCodec))", rawCG),
+                    ("Model A: \(modelA.shortName) (\(String(format: "%.1fms", outA.telemetry.mattingMs)))", aCG),
+                    ("Model B: \(modelB.shortName) (\(String(format: "%.1fms", outB.telemetry.mattingMs)))", bCG),
+                    ("Alpha A: \(modelA.shortName)", alphaACG),
+                    ("Alpha B: \(modelB.shortName)", alphaBCG),
+                    ("Guided: \(currentConfig.guidedFilterEnabled ? "ON" : "OFF") | Spill: \(currentConfig.spillRemovalEnabled ? "ON" : "OFF")", bCG),
+                ]
+                try Self.renderContactSheet(tiles: tiles, columns: 3, tileWidth: 640, tileHeight: 360, to: sheetURL)
+
+                await MainActor.run { [weak self] in
+                    self?.lastABPackURL = outDir
+                    self?.isExportingABPack = false
+                    self?.showStatus("Saved A/B pack to \(outDir.lastPathComponent)")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.isExportingABPack = false
+                    self?.errorMessage = "A/B pack failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    // MARK: - File Pickers
+
+    public func chooseBackgroundFile(isVideo: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if isVideo {
+            panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+        } else {
+            panel.allowedContentTypes = [.image, .png, .jpeg, .heic]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            config.backgroundStyle = isVideo ? .customVideo(url) : .customImage(url)
+            showStatus("Backdrop: \(url.lastPathComponent)")
+        }
+    }
+
+    public func chooseCustomLUT() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let cubeType = UTType(filenameExtension: "cube") {
+            panel.allowedContentTypes = [cubeType]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            config.lutChoice = .custom(url)
+            showStatus("LUT: \(url.lastPathComponent)")
+        }
+    }
+
+    public func revealInFinder(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public func showStatus(_ message: String) {
+        statusMessage = message
+        statusTask?.cancel()
+        statusTask = Task {
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if !Task.isCancelled {
+                statusMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private nonisolated static func timestampSlug() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        return fmt.string(from: Date())
+    }
+
+    private nonisolated static func cgImage(from texture: MTLTexture) -> CGImage? {
+        let w = texture.width
+        let h = texture.height
+        let region = MTLRegionMake2D(0, 0, w, h)
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+
+        switch texture.pixelFormat {
+        case .rgba16Float:
+            var raw = [UInt16](repeating: 0, count: w * h * 4)
+            raw.withUnsafeMutableBytes { buf in
+                texture.getBytes(buf.baseAddress!, bytesPerRow: w * 8, from: region, mipmapLevel: 0)
+            }
+            for i in 0..<(w * h) {
+                let p = i * 4
+                rgba[p] = UInt8(max(0, min(1, Float(Float16(bitPattern: raw[p])))) * 255.0 + 0.5)
+                rgba[p + 1] = UInt8(max(0, min(1, Float(Float16(bitPattern: raw[p + 1])))) * 255.0 + 0.5)
+                rgba[p + 2] = UInt8(max(0, min(1, Float(Float16(bitPattern: raw[p + 2])))) * 255.0 + 0.5)
+            }
+        case .r16Float:
+            var raw = [UInt16](repeating: 0, count: w * h)
+            raw.withUnsafeMutableBytes { buf in
+                texture.getBytes(buf.baseAddress!, bytesPerRow: w * 2, from: region, mipmapLevel: 0)
+            }
+            for i in 0..<(w * h) {
+                let v = UInt8(max(0, min(1, Float(Float16(bitPattern: raw[i])))) * 255.0 + 0.5)
+                let p = i * 4
+                rgba[p] = v; rgba[p + 1] = v; rgba[p + 2] = v
+            }
+        default:
+            return nil
+        }
+
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    private nonisolated static func renderContactSheet(
+        tiles: [(String, CGImage?)],
+        columns: Int,
+        tileWidth: Int,
+        tileHeight: Int,
+        to url: URL
+    ) throws {
+        let rows = max(1, (tiles.count + columns - 1) / columns)
+        let labelH = 28
+        let pad = 8
+        let canvasW = columns * tileWidth + (columns + 1) * pad
+        let canvasH = rows * (tileHeight + labelH) + (rows + 1) * pad
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: canvasW,
+            height: canvasH,
+            bitsPerComponent: 8,
+            bytesPerRow: canvasW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw VideoEngineError.snapshotError("Failed to create contact sheet CGContext")
+        }
+
+        ctx.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+
+        let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 14, nil)
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0.94, green: 0.96, blue: 0.98, alpha: 1.0),
+        ]
+
+        for (index, tile) in tiles.enumerated() {
+            let col = index % columns
+            let row = index / columns
+            let x = pad + col * (tileWidth + pad)
+            let yTop = canvasH - pad - row * (tileHeight + labelH + pad)
+            let imageRect = CGRect(x: x, y: yTop - labelH - tileHeight, width: tileWidth, height: tileHeight)
+            let barRect = CGRect(x: x, y: yTop - labelH, width: tileWidth, height: labelH)
+
+            ctx.setFillColor(CGColor(red: 0.13, green: 0.15, blue: 0.18, alpha: 1.0))
+            ctx.fill(barRect)
+            ctx.setFillColor(CGColor(red: 0.03, green: 0.03, blue: 0.04, alpha: 1.0))
+            ctx.fill(imageRect)
+
+            if let img = tile.1 {
+                ctx.draw(img, in: imageRect)
+            }
+
+            let attr = NSAttributedString(string: tile.0, attributes: textAttrs)
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.textPosition = CGPoint(x: CGFloat(x + 10), y: barRect.minY + 8)
+            CTLineDraw(line, ctx)
+        }
+
+        guard let outImage = ctx.makeImage(),
+              let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw VideoEngineError.snapshotError("Failed to finalize contact sheet PNG")
+        }
+        CGImageDestinationAddImage(dest, outImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw VideoEngineError.snapshotError("CGImageDestinationFinalize failed for \(url.path)")
+        }
+    }
+}

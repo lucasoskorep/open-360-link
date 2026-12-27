@@ -1,0 +1,702 @@
+import AVFoundation
+import Open360LinkKit
+import Open360LinkVideoEngine
+import SwiftUI
+
+private enum BackgroundStyleTag: String, CaseIterable, Identifiable {
+    case none = "None"
+    case gaussianBlur = "Gaussian Blur"
+    case depthBokeh = "Depth Bokeh"
+    case customImage = "Custom Image"
+    case customVideo = "Custom Video"
+
+    var id: String { rawValue }
+
+    static func from(_ style: Open360LinkVideoEngine.BackgroundStyle) -> BackgroundStyleTag {
+        switch style {
+        case .none: return .none
+        case .gaussianBlur: return .gaussianBlur
+        case .depthBokeh: return .depthBokeh
+        case .customImage: return .customImage
+        case .customVideo: return .customVideo
+        }
+    }
+}
+
+private enum LUTTag: String, CaseIterable, Identifiable {
+    case none = "None"
+    case naturalClean = "Natural Clean"
+    case warmStudio = "Warm Studio"
+    case tealCinema = "Teal Cinema"
+    case custom = "Custom .cube"
+
+    var id: String { rawValue }
+
+    static func from(_ choice: CubeLUTChoice) -> LUTTag {
+        switch choice {
+        case .none: return .none
+        case .naturalClean: return .naturalClean
+        case .warmStudio: return .warmStudio
+        case .tealCinema: return .tealCinema
+        case .custom: return .custom
+        }
+    }
+}
+
+public struct StudioWindowView: View {
+    @ObservedObject public var cameraVM: CameraViewModel
+    @ObservedObject public var studioVM: StudioViewModel
+    @ObservedObject private var hostBridge = StudioHostBridge.shared
+
+    private let brandGreen = Color(red: 0.0, green: 0.85, blue: 0.44)
+    private let canvasBG = Color(red: 0.055, green: 0.059, blue: 0.071)
+    private let chromeBG = Color(red: 0.095, green: 0.102, blue: 0.12)
+
+    public init(cameraVM: CameraViewModel, studioVM: StudioViewModel) {
+        self.cameraVM = cameraVM
+        self.studioVM = studioVM
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Divider().background(Color.white.opacity(0.08))
+
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    previewCanvas
+                    Divider().background(Color.white.opacity(0.08))
+                    comparisonBar
+                }
+
+                Divider().background(Color.white.opacity(0.08))
+
+                controlsSidebar
+                    .frame(width: 300)
+                    .background(chromeBG)
+            }
+        }
+        .background(canvasBG)
+        .preferredColorScheme(.dark)
+        .frame(minWidth: 1060, minHeight: 680)
+    }
+
+    // MARK: - Top Bar
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Picker("Source", selection: $studioVM.selectedSourceID) {
+                    ForEach(studioVM.availableDevices, id: \.uniqueID) { device in
+                        Text(device.localizedName).tag(device.uniqueID)
+                    }
+                    Divider()
+                    Text("Synthetic Stress Test (Hair & Glasses)")
+                        .tag(StudioViewModel.syntheticSourceID)
+                }
+                .labelsHidden()
+                .frame(width: 225)
+                .controlSize(.small)
+
+                Button {
+                    studioVM.refreshDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh video capture devices")
+            }
+
+            Button {
+                studioVM.toggleCapture()
+            } label: {
+                Label(
+                    studioVM.isRunning ? "Stop" : "Start",
+                    systemImage: studioVM.isRunning ? "stop.fill" : "play.fill"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(studioVM.isRunning ? .red.opacity(0.85) : brandGreen)
+            .controlSize(.small)
+
+            Divider().frame(height: 18)
+
+            HStack(spacing: 4) {
+                Button {
+                    studioVM.toggleRecording()
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(studioVM.isRecording ? Color.red : Color.secondary)
+                            .frame(width: 7, height: 7)
+                        Text(studioVM.isRecording ? "Stop Rec" : "Record")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(studioVM.isRecording ? .red : nil)
+                .controlSize(.small)
+
+                Picker("Codec", selection: $studioVM.recordingCodec) {
+                    Text("HEVC").tag(VideoCodecChoice.hevc)
+                    Text("H.264").tag(VideoCodecChoice.h264)
+                }
+                .labelsHidden()
+                .frame(width: 72)
+                .controlSize(.small)
+                .disabled(studioVM.isRecording)
+            }
+
+            Button {
+                studioVM.captureSnapshot()
+            } label: {
+                Label("Snapshot", systemImage: "camera")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                studioVM.captureABSnapshotPack()
+            } label: {
+                if studioVM.isExportingABPack {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Label("Capture A/B Pack", systemImage: "square.grid.2x2")
+                        .font(.caption.weight(.medium))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(studioVM.isExportingABPack)
+
+            Spacer()
+
+            virtualCameraPill
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(chromeBG)
+    }
+
+    private var virtualCameraPill: some View {
+        Button {
+            if hostBridge.virtualCameraAvailable {
+                let next = !hostBridge.virtualCameraEnabled
+                if let handler = hostBridge.onSetVirtualCameraEnabled {
+                    handler(next)
+                } else {
+                    hostBridge.virtualCameraEnabled = next
+                }
+            } else if let install = hostBridge.onInstallVirtualCamera {
+                install()
+            } else {
+                studioVM.showStatus("Virtual Camera requires the signed Open360LinkStudio host app.")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(
+                        hostBridge.virtualCameraEnabled
+                            ? brandGreen
+                            : (hostBridge.virtualCameraAvailable ? Color.yellow : Color.secondary)
+                    )
+                    .frame(width: 7, height: 7)
+                Text(
+                    hostBridge.virtualCameraAvailable
+                        ? (hostBridge.virtualCameraEnabled ? "Virtual Cam: Live" : "Virtual Cam: Off")
+                        : "Virtual Cam: \(hostBridge.virtualCameraStatusText)"
+                )
+                .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                (hostBridge.virtualCameraEnabled ? brandGreen : Color.white).opacity(hostBridge.virtualCameraEnabled ? 0.2 : 0.08),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        hostBridge.virtualCameraEnabled ? brandGreen.opacity(0.6) : Color.white.opacity(0.14),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(hostBridge.virtualCameraAvailable ? "Toggle Virtual Camera output" : "Install Virtual Camera System Extension")
+    }
+
+    // MARK: - Center Preview Canvas
+
+    private var previewCanvas: some View {
+        ZStack {
+            canvasBG
+
+            MetalPreviewView(
+                frameBuffer: studioVM.frameBuffer,
+                comparisonMode: studioVM.config.comparisonMode,
+                splitPosition: $studioVM.config.splitPosition,
+                leftLabel: studioVM.config.comparisonMode == .dualModelAB
+                    ? studioVM.config.primaryMattingEngine.shortName
+                    : (studioVM.config.comparisonMode == .splitRawVsProcessed ? "Raw" : nil),
+                rightLabel: studioVM.config.comparisonMode == .dualModelAB
+                    ? studioVM.config.secondaryMattingEngine.shortName
+                    : (studioVM.config.comparisonMode == .splitRawVsProcessed ? "Processed" : nil)
+            )
+
+            // Floating telemetry HUD (top-left)
+            VStack {
+                HStack {
+                    telemetryHUD
+                    Spacer()
+                }
+                Spacer()
+            }
+            .padding(12)
+
+            // Idle state call-to-action
+            if !studioVM.isRunning {
+                VStack(spacing: 12) {
+                    Image(systemName: "video.badge.waveform")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.secondary)
+                    Text("Open 360 Link Studio")
+                        .font(.title3.weight(.semibold))
+                    Text("Select your Insta360 Link 2 Pro or run the deterministic Synthetic Stress Test.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Button("Start Preview") {
+                            studioVM.startCapture()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(brandGreen)
+
+                        Button("Synthetic Stress Test") {
+                            studioVM.useSyntheticFeedAndStart()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(24)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+
+            // Bottom toast / error banner
+            VStack {
+                Spacer()
+                if let err = studioVM.errorMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(err)
+                            .font(.caption)
+                            .lineLimit(2)
+                        Spacer()
+                        Button("Dismiss") { studioVM.errorMessage = nil }
+                            .buttonStyle(.borderless)
+                            .font(.caption2)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.45), lineWidth: 1))
+                } else if let msg = studioVM.statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundColor(brandGreen)
+                        Text(msg)
+                            .font(.caption.weight(.medium))
+                        if let packURL = studioVM.lastABPackURL, msg.contains("A/B pack") {
+                            Button("Reveal") { studioVM.revealInFinder(packURL) }
+                                .buttonStyle(.borderless)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(brandGreen)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                }
+            }
+            .padding(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var telemetryHUD: some View {
+        let t = studioVM.telemetry
+        return HStack(spacing: 10) {
+            hudMetric("FPS", String(format: "%.1f", t.fps))
+            hudMetric("Total", String(format: "%.1fms", t.totalMs))
+            hudMetric("Matting", String(format: "%.1fms", t.mattingMs))
+            if t.secondaryMattingMs > 0 || studioVM.config.comparisonMode == .dualModelAB {
+                hudMetric("Model B", String(format: "%.1fms", t.secondaryMattingMs))
+            }
+            hudMetric("Guided", String(format: "%.1fms", t.guidedMs))
+            if t.depthMs > 0 {
+                hudMetric("Depth", String(format: "%.1fms", t.depthMs))
+            }
+            hudMetric("Wire", t.wireCodec)
+            hudMetric("Out", t.width > 0 ? "\(t.width)×\(t.height)" : "—")
+            hudMetric("VCam", hostBridge.virtualCameraEnabled ? "LIVE" : "OFF")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.68), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
+    }
+
+    private func hudMetric(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundColor(.white)
+        }
+    }
+
+    // MARK: - Bottom A/B Comparison Bar
+
+    private var comparisonBar: some View {
+        HStack(spacing: 12) {
+            Picker("Mode", selection: $studioVM.config.comparisonMode) {
+                Text("Processed").tag(PreviewComparisonMode.processed)
+                Text("Split Wipe").tag(PreviewComparisonMode.splitRawVsProcessed)
+                Text("Model A vs B").tag(PreviewComparisonMode.dualModelAB)
+                Text("Alpha Matte").tag(PreviewComparisonMode.alphaMatte)
+                Text("Fringe Heatmap").tag(PreviewComparisonMode.edgeFringeHeatmap)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 460)
+            .controlSize(.small)
+
+            HStack(spacing: 4) {
+                Text("A")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(brandGreen)
+                Picker("Model A", selection: $studioVM.config.primaryMattingEngine) {
+                    ForEach(MattingEngineChoice.allCases) { engine in
+                        Text(engine.isAvailable ? engine.shortName : "\(engine.shortName) (Missing)")
+                            .tag(engine)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 118)
+                .controlSize(.small)
+            }
+
+            HStack(spacing: 4) {
+                Text("B")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.cyan)
+                Picker("Model B", selection: $studioVM.config.secondaryMattingEngine) {
+                    ForEach(MattingEngineChoice.allCases) { engine in
+                        Text(engine.isAvailable ? engine.shortName : "\(engine.shortName) (Missing)")
+                            .tag(engine)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 118)
+                .controlSize(.small)
+            }
+
+            Spacer()
+
+            if studioVM.config.comparisonMode == .splitRawVsProcessed || studioVM.config.comparisonMode == .dualModelAB {
+                HStack(spacing: 6) {
+                    Text(String(format: "Split %.0f%%", studioVM.config.splitPosition * 100))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("50%") {
+                        studioVM.config.splitPosition = 0.5
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(chromeBG)
+    }
+
+    // MARK: - Right Controls Sidebar
+
+    private var controlsSidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                sidebarSection("Capture") {
+                    Picker("Profile", selection: Binding(
+                        get: { studioVM.config.captureProfile },
+                        set: { newProfile in
+                            studioVM.config.captureProfile = newProfile
+                            studioVM.restartCaptureIfRunning()
+                        }
+                    )) {
+                        ForEach(CaptureProfile.allCases) { profile in
+                            Text(profile.displayName).tag(profile)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Picker("Wire Codec", selection: Binding(
+                        get: { studioVM.config.wireFormatPreference },
+                        set: { newPref in
+                            studioVM.config.wireFormatPreference = newPref
+                            studioVM.restartCaptureIfRunning()
+                        }
+                    )) {
+                        Text("Auto 2vuy").tag(WireFormatPreference.auto2vuy)
+                        Text("Force 2vuy").tag(WireFormatPreference.force2vuy)
+                        Text("Force 420v").tag(WireFormatPreference.force420v)
+                    }
+                    .controlSize(.small)
+                }
+
+                sidebarSection("Background") {
+                    let currentTag = BackgroundStyleTag.from(studioVM.config.backgroundStyle)
+                    Picker("Style", selection: Binding(
+                        get: { currentTag },
+                        set: { tag in
+                            switch tag {
+                            case .none:
+                                studioVM.config.backgroundStyle = .none
+                            case .gaussianBlur:
+                                studioVM.config.backgroundStyle = .gaussianBlur
+                            case .depthBokeh:
+                                studioVM.config.backgroundStyle = .depthBokeh
+                            case .customImage:
+                                studioVM.chooseBackgroundFile(isVideo: false)
+                            case .customVideo:
+                                studioVM.chooseBackgroundFile(isVideo: true)
+                            }
+                        }
+                    )) {
+                        ForEach(BackgroundStyleTag.allCases) { tag in
+                            Text(tag.rawValue).tag(tag)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    if case .customImage(let url) = studioVM.config.backgroundStyle {
+                        HStack {
+                            Text(url.lastPathComponent)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Change…") { studioVM.chooseBackgroundFile(isVideo: false) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                    } else if case .customVideo(let url) = studioVM.config.backgroundStyle {
+                        HStack {
+                            Text(url.lastPathComponent)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Change…") { studioVM.chooseBackgroundFile(isVideo: true) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                    }
+
+                    if currentTag == .gaussianBlur || currentTag == .depthBokeh {
+                        studioSlider("Blur Intensity", value: $studioVM.config.blurIntensity, in: 0...1, format: "%.0f%%", scale: 100)
+                    }
+                }
+
+                sidebarSection("Edge Refinement") {
+                    Toggle("Guided Filter", isOn: $studioVM.config.guidedFilterEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                    if studioVM.config.guidedFilterEnabled {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("Guided Diameter")
+                                    .font(.caption)
+                                Spacer()
+                                Text("\(studioVM.config.guidedKernelDiameter)px")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(studioVM.config.guidedKernelDiameter) },
+                                    set: { studioVM.config.guidedKernelDiameter = max(3, Int($0.rounded()) | 1) }
+                                ),
+                                in: 3...25,
+                                step: 2
+                            )
+                            .controlSize(.small)
+                        }
+
+                        studioSlider("Guided Epsilon", value: $studioVM.config.guidedEpsilon, in: 0.0001...0.02, format: "%.4f")
+                    }
+
+                    Toggle("Temporal EMA", isOn: $studioVM.config.temporalEMAEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                    Toggle("Spill Removal", isOn: $studioVM.config.spillRemovalEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                    if studioVM.config.spillRemovalEnabled {
+                        studioSlider("Spill Strength", value: $studioVM.config.spillStrength, in: 0...1, format: "%.0f%%", scale: 100)
+                    }
+
+                    studioSlider("Edge Rim Light", value: $studioVM.config.rimLightStrength, in: 0...1, format: "%.0f%%", scale: 100)
+                }
+
+                sidebarSection("Image Quality") {
+                    Toggle("Low-Light Denoise", isOn: $studioVM.config.lowLightDenoiseEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                    if studioVM.config.lowLightDenoiseEnabled {
+                        studioSlider("Denoise Strength", value: $studioVM.config.denoiseStrength, in: 0...1, format: "%.0f%%", scale: 100)
+                    }
+
+                    Toggle("Face-Masked Skin Retouch", isOn: $studioVM.config.skinRetouchEnabled)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                    if studioVM.config.skinRetouchEnabled {
+                        studioSlider("Retouch Strength", value: $studioVM.config.skinRetouchStrength, in: 0...1, format: "%.0f%%", scale: 100)
+                    }
+
+                    studioSlider("GPU Sharpen", value: $studioVM.config.sharpenAmount, in: 0...1, format: "%.0f%%", scale: 100)
+
+                    HStack {
+                        Text("3D .cube LUT")
+                            .font(.caption)
+                        Spacer()
+                        Picker("LUT", selection: Binding(
+                            get: { LUTTag.from(studioVM.config.lutChoice) },
+                            set: { tag in
+                                switch tag {
+                                case .none: studioVM.config.lutChoice = .none
+                                case .naturalClean: studioVM.config.lutChoice = .naturalClean
+                                case .warmStudio: studioVM.config.lutChoice = .warmStudio
+                                case .tealCinema: studioVM.config.lutChoice = .tealCinema
+                                case .custom: studioVM.chooseCustomLUT()
+                                }
+                            }
+                        )) {
+                            Text("None").tag(LUTTag.none)
+                            Text("Natural Clean").tag(LUTTag.naturalClean)
+                            Text("Warm Studio").tag(LUTTag.warmStudio)
+                            Text("Teal Cinema").tag(LUTTag.tealCinema)
+                            Text("Load .cube…").tag(LUTTag.custom)
+                        }
+                        .labelsHidden()
+                        .frame(width: 136)
+                        .controlSize(.small)
+                    }
+
+                    if case .custom(let url) = studioVM.config.lutChoice {
+                        Text(url.lastPathComponent)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                sidebarSection("Hardware Controls") {
+                    if let snap = cameraVM.snapshot {
+                        HStack {
+                            Text(snap.model.displayName)
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text(cameraVM.isSimulated ? "SIM" : "USB")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background((cameraVM.isSimulated ? Color.secondary : brandGreen).opacity(0.2), in: Capsule())
+                                .foregroundColor(cameraVM.isSimulated ? .secondary : brandGreen)
+                        }
+
+                        if snap.capabilities.supportPrivacyMode {
+                            Toggle("Camera Privacy Sleep", isOn: Binding(
+                                get: { snap.privacyMode },
+                                set: { cameraVM.setPrivacySleep($0) }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+
+                        Button {
+                            cameraVM.resetGimbal()
+                        } label: {
+                            Label("Center Gimbal", systemImage: "scope")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Text("Hardware server offline. Use Menu Bar popover to reconnect.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text("Fine exposure, ISO, shutter, anti-flicker, tracking & presets live in the Menu Bar popover.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    private func sidebarSection<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+            content()
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func studioSlider(
+        _ label: String,
+        value: Binding<Float>,
+        in range: ClosedRange<Float>,
+        format: String,
+        scale: Float = 1.0
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(label)
+                    .font(.caption)
+                Spacer()
+                Text(String(format: format, value.wrappedValue * scale))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(value.wrappedValue) },
+                    set: { value.wrappedValue = Float($0) }
+                ),
+                in: Double(range.lowerBound)...Double(range.upperBound)
+            )
+            .controlSize(.small)
+        }
+    }
+}

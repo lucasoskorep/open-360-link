@@ -3,27 +3,97 @@ import Foundation
 import Open360LinkKit
 import SwiftUI
 
+/// Power-line anti-flicker mode matching Rust `PowerLineFrequency` serde strings.
+public enum AntiFlickerMode: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto"
+    case hz50 = "Hz50"
+    case hz60 = "Hz60"
+    case disabled = "Disabled"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "Auto"
+        case .hz50: return "50Hz"
+        case .hz60: return "60Hz"
+        case .disabled: return "Off"
+        }
+    }
+}
+
+/// Pure formatting and step-table helpers for hardware camera controls.
+public enum CameraControlHelpers {
+    /// Discrete ISO values matching `crates/open-360-link-gui/src/state.rs` (`ISO_LIST`).
+    public static let isoValues: [Int] = [
+        100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
+        1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400,
+    ]
+
+    /// Discrete shutter denominators (`1/N` s) matching `SHUTTER_DENOM_LIST`.
+    public static let shutterDenoms: [Int] = [
+        24, 25, 30, 40, 50, 60, 80, 100, 120, 160, 200,
+        240, 320, 400, 500, 640, 800, 1000, 1600, 2000, 4000, 8000,
+    ]
+
+    public static func nearestIndex(in values: [Int], for target: Int) -> Int {
+        guard !values.isEmpty else { return 0 }
+        var bestIndex = 0
+        var bestDelta = abs(values[0] - target)
+        for idx in 1..<values.count {
+            let delta = abs(values[idx] - target)
+            if delta < bestDelta {
+                bestDelta = delta
+                bestIndex = idx
+            }
+        }
+        return bestIndex
+    }
+
+    public static func clampedSliderIndex(_ index: Double, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return max(0, min(count - 1, Int(index.rounded())))
+    }
+
+    public static func formatISO(_ iso: Int) -> String {
+        "ISO \(max(100, iso))"
+    }
+
+    public static func formatShutter(denominator: Int) -> String {
+        "1/\(max(1, denominator))s"
+    }
+
+    public static func antiFlickerMode(from raw: String) -> AntiFlickerMode {
+        AntiFlickerMode(rawValue: raw) ?? .auto
+    }
+}
+
 @MainActor
-final class CameraViewModel: ObservableObject {
-    @Published var snapshot: CameraStateSnapshot?
-    @Published var isConnecting = true
-    @Published var errorMessage: String?
-    @Published var statusToast: String?
-    @Published var isSimulated = false
+public final class CameraViewModel: ObservableObject {
+    @Published public var snapshot: CameraStateSnapshot?
+    @Published public var isConnecting = true
+    @Published public var errorMessage: String?
+    @Published public var statusToast: String?
+    @Published public var isSimulated = false
 
     // Local slider state for smooth dragging without jitter
-    @Published var zoomValue: Double = 1.0
-    @Published var brightnessValue: Double = 50.0
-    @Published var contrastValue: Double = 50.0
-    @Published var evValue: Double = 0.0
-    @Published var wbKelvinValue: Double = 5000.0
+    @Published public var zoomValue: Double = 1.0
+    @Published public var brightnessValue: Double = 50.0
+    @Published public var contrastValue: Double = 50.0
+    @Published public var saturationValue: Double = 50.0
+    @Published public var sharpnessValue: Double = 50.0
+    @Published public var evValue: Double = 0.0
+    @Published public var wbKelvinValue: Double = 5000.0
+    @Published public var isoIndexValue: Double = 0.0
+    @Published public var shutterIndexValue: Double = 5.0
+    @Published public var focusValue: Double = 50.0
 
-    let serverManager: ServerProcessManager
-    let client: CameraAPIClient
+    public let serverManager: ServerProcessManager
+    public let client: CameraAPIClient
     private var pollTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
-    init() {
+    public init() {
         let manager = ServerProcessManager()
         self.serverManager = manager
         self.client = CameraAPIClient(baseURL: manager.baseURL)
@@ -37,14 +107,30 @@ final class CameraViewModel: ObservableObject {
         Task { await bootAndConnect() }
     }
 
-    var menuBarIconName: String {
+    public var menuBarIconName: String {
         guard let snap = snapshot else {
             return "video.badge.ellipsis"
         }
         return snap.privacyMode ? "video.slash.fill" : "video.fill"
     }
 
-    func bootAndConnect() async {
+    public var currentISOValue: Int {
+        let idx = CameraControlHelpers.clampedSliderIndex(
+            isoIndexValue,
+            count: CameraControlHelpers.isoValues.count
+        )
+        return CameraControlHelpers.isoValues[idx]
+    }
+
+    public var currentShutterDenom: Int {
+        let idx = CameraControlHelpers.clampedSliderIndex(
+            shutterIndexValue,
+            count: CameraControlHelpers.shutterDenoms.count
+        )
+        return CameraControlHelpers.shutterDenoms[idx]
+    }
+
+    public func bootAndConnect() async {
         isConnecting = true
         errorMessage = nil
         do {
@@ -71,7 +157,7 @@ final class CameraViewModel: ObservableObject {
         isConnecting = false
     }
 
-    func startPolling() {
+    public func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -84,18 +170,29 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func applySnapshot(_ snap: CameraStateSnapshot) {
+    public func applySnapshot(_ snap: CameraStateSnapshot) {
         snapshot = snap
         isSimulated = snap.isSimulated
         zoomValue = snap.zoomFactor
         brightnessValue = Double(snap.brightness)
         contrastValue = Double(snap.contrast)
+        saturationValue = Double(snap.saturation)
+        sharpnessValue = Double(snap.sharpness)
         evValue = Double(snap.evCompensation)
         wbKelvinValue = Double(snap.wbKelvin)
+        isoIndexValue = Double(CameraControlHelpers.nearestIndex(
+            in: CameraControlHelpers.isoValues,
+            for: Int(snap.iso)
+        ))
+        shutterIndexValue = Double(CameraControlHelpers.nearestIndex(
+            in: CameraControlHelpers.shutterDenoms,
+            for: Int(snap.shutterSpeed)
+        ))
+        focusValue = Double(max(0, min(100, Int(snap.focus))))
         errorMessage = nil
     }
 
-    func showToast(_ message: String) {
+    public func showToast(_ message: String) {
         statusToast = message
         toastTask?.cancel()
         toastTask = Task {
@@ -106,7 +203,7 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func refreshOrReconnect() {
+    public func refreshOrReconnect() {
         Task {
             do {
                 let res = try await client.reconnect()
@@ -121,25 +218,25 @@ final class CameraViewModel: ObservableObject {
 
     // MARK: - Privacy & Gimbal
 
-    func setPrivacySleep(_ enabled: Bool) {
+    public func setPrivacySleep(_ enabled: Bool) {
         runAction(toast: enabled ? "Privacy Sleep on" : "Camera awake") {
             try await self.client.postSystem(["privacy_mode": enabled])
         }
     }
 
-    func setUltimatePrivacy(_ enabled: Bool) {
+    public func setUltimatePrivacy(_ enabled: Bool) {
         runAction(toast: enabled ? "Mute in Privacy on" : "Mute in Privacy off") {
             try await self.client.setExtendFunction("UltimatePrivacyMode", enabled: enabled)
         }
     }
 
-    func resetGimbal() {
+    public func resetGimbal() {
         runAction(toast: "Gimbal centered") {
             try await self.client.postPTZ(["reset_gimbal": true, "zoom": 100])
         }
     }
 
-    func startRelativeMove(panDir: Int, tiltDir: Int) {
+    public func startRelativeMove(panDir: Int, tiltDir: Int) {
         Task {
             let payload: [String: Any] = [
                 "pan_speed": panDir == 0 ? 0 : 6,
@@ -153,7 +250,7 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func stopRelativeMove() {
+    public func stopRelativeMove() {
         Task {
             if let snap = try? await client.postPTZ(["stop": true]) {
                 applySnapshot(snap)
@@ -161,7 +258,7 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func setZoom(_ factor: Double) {
+    public func setZoom(_ factor: Double) {
         let clamped = max(1.0, min(4.0, factor))
         zoomValue = clamped
         let raw = Int((clamped * 100.0).rounded())
@@ -172,25 +269,25 @@ final class CameraViewModel: ObservableObject {
 
     // MARK: - Video Mode & Presets
 
-    func setVideoMode(_ mode: VideoMode) {
+    public func setVideoMode(_ mode: VideoMode) {
         runAction(toast: "Mode: \(mode.displayName)") {
             try await self.client.setMode(mode)
         }
     }
 
-    func recallPreset(_ index: Int) {
+    public func recallPreset(_ index: Int) {
         runAction(toast: "Recalled Preset \(index + 1)") {
             try await self.client.preset(action: "recall", index: index)
         }
     }
 
-    func savePreset(_ index: Int) {
+    public func savePreset(_ index: Int) {
         runAction(toast: "Saved Preset \(index + 1)") {
             try await self.client.preset(action: "save", index: index)
         }
     }
 
-    func deletePreset(_ index: Int) {
+    public func deletePreset(_ index: Int) {
         runAction(toast: "Deleted Preset \(index + 1)") {
             try await self.client.preset(action: "delete", index: index)
         }
@@ -198,13 +295,13 @@ final class CameraViewModel: ObservableObject {
 
     // MARK: - Tracking & Smart Composition
 
-    func setAiZoom(_ enabled: Bool) {
+    public func setAiZoom(_ enabled: Bool) {
         runAction {
             try await self.client.postTracking(["ai_zoom": enabled])
         }
     }
 
-    func setCompositionStyle(_ style: CompositionStyle) {
+    public func setCompositionStyle(_ style: CompositionStyle) {
         runAction(toast: "Framing: \(style.displayName)") {
             try await self.client.postTracking([
                 "ai_zoom": true,
@@ -213,25 +310,25 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func setTrackSpeed(_ speed: TrackSpeed) {
+    public func setTrackSpeed(_ speed: TrackSpeed) {
         runAction {
             try await self.client.postTracking(["track_speed": speed.rawValue])
         }
     }
 
-    func setAllGestures(_ enabled: Bool) {
+    public func setAllGestures(_ enabled: Bool) {
         runAction {
             try await self.client.postTracking(["all_gestures": enabled])
         }
     }
 
-    func setGesture(_ name: String, enabled: Bool) {
+    public func setGesture(_ name: String, enabled: Bool) {
         runAction {
             try await self.client.postTracking(["gesture": [name, enabled]])
         }
     }
 
-    func setSmartAdjustment(_ enabled: Bool) {
+    public func setSmartAdjustment(_ enabled: Bool) {
         runAction {
             try await self.client.setExtendFunction("SmartAdjustment", enabled: enabled)
         }
@@ -239,89 +336,165 @@ final class CameraViewModel: ObservableObject {
 
     // MARK: - Audio & Image
 
-    func setAudioMode(_ mode: AudioCaptureMode) {
+    public func setAudioMode(_ mode: AudioCaptureMode) {
         runAction(toast: "Mic: \(mode.displayName)") {
             try await self.client.postAudio(["audio_mode": mode.rawValue])
         }
     }
 
-    func setAudioDenoise(_ enabled: Bool) {
+    public func setAudioDenoise(_ enabled: Bool) {
         runAction {
             try await self.client.postAudio(["audio_denoise": enabled])
         }
     }
 
-    func setHDR(_ enabled: Bool) {
+    public func setHDR(_ enabled: Bool) {
         runAction {
             try await self.client.postImage(["hdr": enabled])
         }
     }
 
-    func setAutoExposure(_ enabled: Bool) {
+    public func setAutoExposure(_ enabled: Bool) {
         runAction {
             try await self.client.postImage(["auto_exposure": enabled])
         }
     }
 
-    func setEV(_ ev: Double) {
+    public func setEV(_ ev: Double) {
         evValue = ev
         runAction {
             try await self.client.postImage(["ev_compensation": ev])
         }
     }
 
-    func setAutoWhiteBalance(_ enabled: Bool) {
+    public func setISO(_ iso: Int) {
+        let clamped = max(100, min(6400, iso))
+        isoIndexValue = Double(CameraControlHelpers.nearestIndex(
+            in: CameraControlHelpers.isoValues,
+            for: clamped
+        ))
+        runAction(toast: CameraControlHelpers.formatISO(clamped)) {
+            try await self.client.postImage(["auto_exposure": false, "iso": clamped])
+        }
+    }
+
+    public func setISOIndex(_ index: Double) {
+        let idx = CameraControlHelpers.clampedSliderIndex(
+            index,
+            count: CameraControlHelpers.isoValues.count
+        )
+        setISO(CameraControlHelpers.isoValues[idx])
+    }
+
+    public func setShutter(_ denominator: Int) {
+        let clamped = max(24, min(8000, denominator))
+        shutterIndexValue = Double(CameraControlHelpers.nearestIndex(
+            in: CameraControlHelpers.shutterDenoms,
+            for: clamped
+        ))
+        runAction(toast: "Shutter \(CameraControlHelpers.formatShutter(denominator: clamped))") {
+            try await self.client.postImage(["auto_exposure": false, "shutter_speed": clamped])
+        }
+    }
+
+    public func setShutterIndex(_ index: Double) {
+        let idx = CameraControlHelpers.clampedSliderIndex(
+            index,
+            count: CameraControlHelpers.shutterDenoms.count
+        )
+        setShutter(CameraControlHelpers.shutterDenoms[idx])
+    }
+
+    public func setAutoWhiteBalance(_ enabled: Bool) {
         runAction {
             try await self.client.postImage(["wb_auto": enabled])
         }
     }
 
-    func setWBKelvin(_ kelvin: Double) {
+    public func setWBKelvin(_ kelvin: Double) {
         wbKelvinValue = kelvin
         runAction {
             try await self.client.postImage(["wb_auto": false, "wb_kelvin": Int(kelvin.rounded())])
         }
     }
 
-    func setBrightness(_ value: Double) {
-        brightnessValue = value
+    public func setBrightness(_ value: Double) {
+        let clamped = max(0, min(100, value))
+        brightnessValue = clamped
         runAction {
-            try await self.client.postImage(["brightness": Int(value.rounded())])
+            try await self.client.postImage(["brightness": Int(clamped.rounded())])
         }
     }
 
-    func setContrast(_ value: Double) {
-        contrastValue = value
+    public func setContrast(_ value: Double) {
+        let clamped = max(0, min(100, value))
+        contrastValue = clamped
         runAction {
-            try await self.client.postImage(["contrast": Int(value.rounded())])
+            try await self.client.postImage(["contrast": Int(clamped.rounded())])
         }
     }
 
-    func setFilterMode(_ mode: FilterMode) {
+    public func setSaturation(_ value: Double) {
+        let clamped = max(0, min(100, value))
+        saturationValue = clamped
+        runAction {
+            try await self.client.postImage(["saturation": Int(clamped.rounded())])
+        }
+    }
+
+    public func setSharpness(_ value: Double) {
+        let clamped = max(0, min(100, value))
+        sharpnessValue = clamped
+        runAction {
+            try await self.client.postImage(["sharpness": Int(clamped.rounded())])
+        }
+    }
+
+    public func setFilterMode(_ mode: FilterMode) {
         runAction {
             try await self.client.postImage(["filter_mode": mode.rawValue])
         }
     }
 
-    func setAutoFocus(_ enabled: Bool) {
+    public func setAntiFlicker(_ mode: AntiFlickerMode) {
+        runAction(toast: "Anti-Flicker: \(mode.displayName)") {
+            try await self.client.postSystem(["power_line_frequency": mode.rawValue])
+        }
+    }
+
+    public func setAutoFocus(_ enabled: Bool) {
         runAction {
             try await self.client.postPTZ(["auto_focus": enabled])
         }
     }
 
-    func setHorizontalMirror(_ enabled: Bool) {
+    public func setFocus(_ value: Double) {
+        let clamped = max(0, min(100, value))
+        focusValue = clamped
+        runAction {
+            try await self.client.postPTZ(["auto_focus": false, "focus": Int(clamped.rounded())])
+        }
+    }
+
+    public func setHorizontalMirror(_ enabled: Bool) {
         runAction {
             try await self.client.setExtendFunction("HorizontalMirror", enabled: enabled)
         }
     }
 
-    func setVerticalMirror(_ enabled: Bool) {
+    public func setVerticalMirror(_ enabled: Bool) {
         runAction {
             try await self.client.setExtendFunction("VerticalMirror", enabled: enabled)
         }
     }
 
-    func resetImageDefaults() {
+    public func resetImageDefaults() {
+        saturationValue = 50.0
+        sharpnessValue = 50.0
+        brightnessValue = 50.0
+        contrastValue = 50.0
+        evValue = 0.0
+        wbKelvinValue = 5000.0
         runAction(toast: "Image defaults restored") {
             try await self.client.postImage([
                 "auto_exposure": true,
@@ -340,7 +513,11 @@ final class CameraViewModel: ObservableObject {
 
     // MARK: - App Helpers
 
-    func openFullDesktopApp() {
+    public func activateStudioWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func openFullDesktopApp() {
         let appURL = URL(fileURLWithPath: "/Applications/Open 360 Link.app")
         if FileManager.default.fileExists(atPath: appURL.path) {
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
@@ -349,14 +526,14 @@ final class CameraViewModel: ObservableObject {
         }
     }
 
-    func copyWebRemoteURL() {
+    public func copyWebRemoteURL() {
         let urlString = serverManager.baseURL.absoluteString
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(urlString, forType: .string)
         showToast("Copied \(urlString)")
     }
 
-    func quitApp() {
+    public func quitApp() {
         pollTask?.cancel()
         serverManager.stop()
         NSApplication.shared.terminate(nil)

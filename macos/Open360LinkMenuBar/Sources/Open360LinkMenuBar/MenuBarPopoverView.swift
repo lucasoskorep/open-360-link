@@ -1,3 +1,4 @@
+import AppKit
 import Open360LinkKit
 import SwiftUI
 
@@ -9,15 +10,22 @@ enum PopoverTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-struct MenuBarPopoverView: View {
-    @ObservedObject var vm: CameraViewModel
+public struct MenuBarPopoverView: View {
+    @ObservedObject public var vm: CameraViewModel
+    @ObservedObject private var hostBridge = StudioHostBridge.shared
+    @Environment(\.openWindow) private var openWindow
     @State private var selectedTab: PopoverTab = .gimbal
 
     private let brandGreen = Color(red: 0.0, green: 0.85, blue: 0.44)
 
-    var body: some View {
+    public init(vm: CameraViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
         VStack(spacing: 10) {
             headerSection
+            studioQuickStrip
 
             if let err = vm.errorMessage {
                 HStack(spacing: 6) {
@@ -56,7 +64,7 @@ struct MenuBarPopoverView: View {
                     }
                     .padding(.vertical, 2)
                 }
-                .frame(maxHeight: 370)
+                .frame(maxHeight: 380)
             } else if vm.isConnecting {
                 VStack(spacing: 8) {
                     ProgressView()
@@ -97,7 +105,14 @@ struct MenuBarPopoverView: View {
             footerSection
         }
         .padding(12)
-        .frame(width: 348)
+        .frame(width: 356)
+    }
+
+    // MARK: - Actions
+
+    private func openStudio() {
+        openWindow(id: "studio")
+        vm.activateStudioWindow()
     }
 
     // MARK: - Header
@@ -135,6 +150,17 @@ struct MenuBarPopoverView: View {
             Spacer()
 
             Button {
+                openStudio()
+            } label: {
+                Label("Studio", systemImage: "slider.horizontal.below.rectangle")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(brandGreen)
+            .controlSize(.small)
+            .help("Open Metal Studio preview & A/B window")
+
+            Button {
                 vm.refreshOrReconnect()
             } label: {
                 Image(systemName: "arrow.clockwise")
@@ -142,6 +168,76 @@ struct MenuBarPopoverView: View {
             .buttonStyle(.borderless)
             .help("Refresh & reconnect USB camera")
         }
+    }
+
+    // MARK: - Virtual Camera & Background Strip
+
+    private var studioQuickStrip: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(hostBridge.virtualCameraEnabled ? brandGreen : (hostBridge.virtualCameraAvailable ? Color.yellow : Color.secondary))
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Virtual Camera")
+                        .font(.caption.weight(.medium))
+                    Text(hostBridge.virtualCameraStatusText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if hostBridge.virtualCameraAvailable {
+                    Toggle("", isOn: Binding(
+                        get: { hostBridge.virtualCameraEnabled },
+                        set: { enabled in
+                            if let handler = hostBridge.onSetVirtualCameraEnabled {
+                                handler(enabled)
+                            } else {
+                                hostBridge.virtualCameraEnabled = enabled
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                } else if let install = hostBridge.onInstallVirtualCamera {
+                    Button("Install") {
+                        install()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                } else {
+                    Button("Setup") {
+                        openStudio()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "person.and.background.dotted")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text("Background Mode & Bokeh")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Open in Studio ›") {
+                    openStudio()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(brandGreen)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
     // MARK: - Quick Action Bar
@@ -190,7 +286,6 @@ struct MenuBarPopoverView: View {
 
     private func gimbalTab(_ snap: CameraStateSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Video Modes
             sectionCard("Video Mode") {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     ForEach(snap.availableVideoModes) { mode in
@@ -214,7 +309,6 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            // Gimbal D-Pad + Zoom
             sectionCard("Gimbal & Zoom") {
                 HStack(alignment: .center, spacing: 14) {
                     if snap.capabilities.hasPhysicalGimbal {
@@ -265,7 +359,6 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            // Hardware PTZ Presets (1..6)
             sectionCard("Hardware Presets (Right-click to Save/Delete)") {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
                     ForEach(0..<snap.presetFlags.slotCount, id: \.self) { idx in
@@ -425,7 +518,7 @@ struct MenuBarPopoverView: View {
                 .controlSize(.small)
             }
 
-            sectionCard("Image & Color", trailingButton: ("Reset", { vm.resetImageDefaults() })) {
+            sectionCard("Exposure & Optics", trailingButton: ("Reset", { vm.resetImageDefaults() })) {
                 Toggle("HDR", isOn: Binding(
                     get: { snap.hdrEnabled },
                     set: { vm.setHDR($0) }
@@ -445,7 +538,64 @@ struct MenuBarPopoverView: View {
                     labeledSlider("EV", value: $vm.evValue, range: -3.0...3.0, step: 0.3, format: "%+.1f") {
                         vm.setEV(vm.evValue)
                     }
+                } else if !snap.hdrEnabled {
+                    labeledValueSlider(
+                        "Manual ISO",
+                        value: $vm.isoIndexValue,
+                        range: 0...Double(CameraControlHelpers.isoValues.count - 1),
+                        valueText: CameraControlHelpers.formatISO(vm.currentISOValue)
+                    ) {
+                        vm.setISOIndex(vm.isoIndexValue)
+                    }
+
+                    labeledValueSlider(
+                        "Manual Shutter",
+                        value: $vm.shutterIndexValue,
+                        range: 0...Double(CameraControlHelpers.shutterDenoms.count - 1),
+                        valueText: CameraControlHelpers.formatShutter(denominator: vm.currentShutterDenom)
+                    ) {
+                        vm.setShutterIndex(vm.shutterIndexValue)
+                    }
+
+                    HStack(spacing: 6) {
+                        Button("1/60s (30fps)") {
+                            vm.setShutter(60)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(vm.currentShutterDenom == 60 ? brandGreen : nil)
+
+                        Button("1/120s (60fps)") {
+                            vm.setShutter(120)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(vm.currentShutterDenom == 120 ? brandGreen : nil)
+
+                        Spacer()
+                        Text("180°")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Anti-Flicker")
+                        .font(.caption)
+                    Picker("Anti-Flicker", selection: Binding(
+                        get: { CameraControlHelpers.antiFlickerMode(from: snap.powerLineFrequency) },
+                        set: { vm.setAntiFlicker($0) }
+                    )) {
+                        ForEach(AntiFlickerMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+
+                Divider()
 
                 Toggle("Auto White Balance", isOn: Binding(
                     get: { snap.wbAuto },
@@ -466,6 +616,14 @@ struct MenuBarPopoverView: View {
 
                 labeledSlider("Contrast", value: $vm.contrastValue, range: 0...100, step: 1, format: "%.0f") {
                     vm.setContrast(vm.contrastValue)
+                }
+
+                labeledSlider("Saturation", value: $vm.saturationValue, range: 0...100, step: 1, format: "%.0f") {
+                    vm.setSaturation(vm.saturationValue)
+                }
+
+                labeledSlider("Sharpness", value: $vm.sharpnessValue, range: 0...100, step: 1, format: "%.0f") {
+                    vm.setSharpness(vm.sharpnessValue)
                 }
 
                 HStack {
@@ -510,6 +668,12 @@ struct MenuBarPopoverView: View {
                         .controlSize(.small)
                     }
                 }
+
+                if !snap.autoFocus {
+                    labeledSlider("Manual Focus", value: $vm.focusValue, range: 0...100, step: 1, format: "%.0f") {
+                        vm.setFocus(vm.focusValue)
+                    }
+                }
             }
         }
     }
@@ -532,6 +696,31 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.secondary)
             }
             Slider(value: value, in: range, step: step) { editing in
+                if !editing {
+                    onCommit()
+                }
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func labeledValueSlider(
+        _ label: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        valueText: String,
+        onCommit: @escaping () -> Void
+    ) -> some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(label)
+                    .font(.caption)
+                Spacer()
+                Text(valueText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: 1.0) { editing in
                 if !editing {
                     onCommit()
                 }
@@ -568,10 +757,10 @@ struct MenuBarPopoverView: View {
     private var footerSection: some View {
         HStack {
             Button {
-                vm.openFullDesktopApp()
+                openStudio()
             } label: {
-                Label("Open Full App", systemImage: "macwindow")
-                    .font(.caption)
+                Label("Open Studio", systemImage: "macwindow")
+                    .font(.caption.weight(.medium))
             }
             .buttonStyle(.borderless)
 
