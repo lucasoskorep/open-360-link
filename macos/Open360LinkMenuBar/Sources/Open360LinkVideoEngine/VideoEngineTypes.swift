@@ -335,6 +335,21 @@ public enum BehindSubjectOverlayMode: String, CaseIterable, Codable, Sendable, I
     }
 }
 
+/// Audio input source for Beat-Reactive FX modulation.
+public enum AudioBeatSource: String, CaseIterable, Codable, Sendable, Identifiable {
+    case microphone
+    case systemAudio
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .microphone: return "Microphone (Voice / Room)"
+        case .systemAudio: return "System Audio (Spotify / Music)"
+        }
+    }
+}
+
 /// Built-in or user-supplied 3D `.cube` color grading LUT.
 public enum CubeLUTChoice: Equatable, Hashable, Codable, Sendable {
     case none
@@ -431,6 +446,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
 
     // Audio / Mic Beat-Reactive FX modulation
     public var audioReactiveEnabled: Bool
+    public var audioBeatSource: AudioBeatSource
     public var audioReactiveSensitivity: Float
 
     // Behind-Subject Overlay (3D Title Behind Head or transparent StreamElements/Twitch Web URL)
@@ -477,6 +493,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         creativeFXOutlineWidth: Float = 4.0,
         creativeFXGlowStrength: Float = 0.78,
         audioReactiveEnabled: Bool = false,
+        audioBeatSource: AudioBeatSource = .microphone,
         audioReactiveSensitivity: Float = 0.75,
         behindOverlayMode: BehindSubjectOverlayMode = .off,
         behindOverlayTitle: String = "LIVE NOW",
@@ -516,6 +533,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         self.creativeFXOutlineWidth = creativeFXOutlineWidth
         self.creativeFXGlowStrength = creativeFXGlowStrength
         self.audioReactiveEnabled = audioReactiveEnabled
+        self.audioBeatSource = audioBeatSource
         self.audioReactiveSensitivity = audioReactiveSensitivity
         self.behindOverlayMode = behindOverlayMode
         self.behindOverlayTitle = behindOverlayTitle
@@ -559,6 +577,7 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         self.creativeFXOutlineWidth = try c.decodeIfPresent(Float.self, forKey: .creativeFXOutlineWidth) ?? d.creativeFXOutlineWidth
         self.creativeFXGlowStrength = try c.decodeIfPresent(Float.self, forKey: .creativeFXGlowStrength) ?? d.creativeFXGlowStrength
         self.audioReactiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioReactiveEnabled) ?? d.audioReactiveEnabled
+        self.audioBeatSource = try c.decodeIfPresent(AudioBeatSource.self, forKey: .audioBeatSource) ?? d.audioBeatSource
         self.audioReactiveSensitivity = try c.decodeIfPresent(Float.self, forKey: .audioReactiveSensitivity) ?? d.audioReactiveSensitivity
         self.behindOverlayMode = try c.decodeIfPresent(BehindSubjectOverlayMode.self, forKey: .behindOverlayMode) ?? d.behindOverlayMode
         self.behindOverlayTitle = try c.decodeIfPresent(String.self, forKey: .behindOverlayTitle) ?? d.behindOverlayTitle

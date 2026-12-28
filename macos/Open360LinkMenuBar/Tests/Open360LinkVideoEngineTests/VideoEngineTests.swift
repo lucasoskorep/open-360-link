@@ -1287,4 +1287,70 @@ final class VideoEngineTests: XCTestCase {
         XCTAssertEqual(box.overlay?.title, "RAID INCOMING")
         XCTAssertEqual(box.overlay?.subtitle, "100 VIEWERS")
     }
+
+    func testFXPackExportImportRoundtripWithBundledLUTAndBackdrop() throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("fxpack-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let sampleLUT = tmp.appendingPathComponent("NeonTest.cube")
+        try """
+        TITLE "NeonTest"
+        LUT_3D_SIZE 2
+        0 0 0
+        1 0 0
+        0 1 0
+        1 1 0
+        0 0 1
+        1 0 1
+        0 1 1
+        1 1 1
+        """.write(to: sampleLUT, atomically: true, encoding: .utf8)
+
+        let sampleBG = tmp.appendingPathComponent("CyberStudio.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: sampleBG)
+
+        let cfg = VideoPipelineConfig(
+            captureProfile: .metalfx1080p60To4K,
+            primaryMattingEngine: .hybridRVMVisionFG,
+            backgroundStyle: .customImage(sampleBG),
+            lutChoice: .custom(sampleLUT),
+            creativeFXMode: .neonFringeTrail,
+            creativeFXPalette: .electricCyanPink,
+            creativeFXBackdropMode: .darkVoid,
+            creativeFXTrailDecay: 0.91,
+            audioReactiveEnabled: true,
+            audioBeatSource: .systemAudio,
+            behindOverlayMode: .broadcastTitle,
+            behindOverlayTitle: "LIVE ON KICK"
+        )
+
+        let packURL = tmp.appendingPathComponent("Cyberpunk_Drop.fxpack")
+        let manifest = try FXPackManager.exportPack(name: "Cyberpunk Drop", author: "Anthony", config: cfg, to: packURL)
+        XCTAssertTrue(fm.fileExists(atPath: packURL.path))
+        XCTAssertEqual(manifest.bundledLUTRelativePath, "lut/NeonTest.cube")
+        XCTAssertEqual(manifest.bundledBackdropRelativePath, "backdrop/CyberStudio.png")
+
+        let assetsDst = tmp.appendingPathComponent("InstalledAssets", isDirectory: true)
+        let imported = try FXPackManager.importPack(from: packURL, assetsRootDirectory: assetsDst)
+        XCTAssertEqual(imported.manifest.name, "Cyberpunk Drop")
+        XCTAssertEqual(imported.config.creativeFXMode, .neonFringeTrail)
+        XCTAssertEqual(imported.config.creativeFXPalette, .electricCyanPink)
+        XCTAssertEqual(imported.config.audioBeatSource, .systemAudio)
+        XCTAssertEqual(imported.config.behindOverlayTitle, "LIVE ON KICK")
+
+        if case .custom(let importedLUT) = imported.config.lutChoice {
+            XCTAssertTrue(fm.fileExists(atPath: importedLUT.path))
+            XCTAssertTrue(importedLUT.path.hasPrefix(assetsDst.path))
+        } else {
+            XCTFail("Expected custom imported LUT URL")
+        }
+        if case .customImage(let importedBG) = imported.config.backgroundStyle {
+            XCTAssertTrue(fm.fileExists(atPath: importedBG.path))
+            XCTAssertTrue(importedBG.path.hasPrefix(assetsDst.path))
+        } else {
+            XCTFail("Expected custom imported backdrop URL")
+        }
+    }
 }

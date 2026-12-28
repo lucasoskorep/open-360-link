@@ -38,6 +38,7 @@ let package = Package(
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("WebKit"),
                 .linkedFramework("Network"),
+                .linkedFramework("ScreenCaptureKit"),
             ]
         ),
         .executableTarget(

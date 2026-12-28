@@ -777,7 +777,17 @@ public struct StudioWindowView: View {
                         .controlSize(.small)
 
                         if studioVM.config.audioReactiveEnabled {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Picker("Audio Source", selection: Binding(
+                                    get: { studioVM.config.audioBeatSource },
+                                    set: { studioVM.setAudioBeatSource($0) }
+                                )) {
+                                    ForEach(AudioBeatSource.allCases) { src in
+                                        Text(src.displayName).tag(src)
+                                    }
+                                }
+                                .controlSize(.small)
+
                                 HStack {
                                     Text("Beat Pulse")
                                         .font(.caption2)
@@ -798,7 +808,7 @@ public struct StudioWindowView: View {
                                 .frame(height: 6)
 
                                 studioSlider(
-                                    "Mic Sensitivity",
+                                    "Beat Sensitivity",
                                     value: Binding(
                                         get: { studioVM.config.audioReactiveSensitivity },
                                         set: { studioVM.updateAudioSensitivity($0) }
@@ -809,6 +819,30 @@ public struct StudioWindowView: View {
                                 )
                             }
                         }
+                    }
+
+                    Divider().background(Color.white.opacity(0.08))
+
+                    HStack(spacing: 6) {
+                        Button {
+                            studioVM.exportFXPack()
+                        } label: {
+                            Label("Export .fxpack", systemImage: "square.and.arrow.up")
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            studioVM.importFXPack()
+                        } label: {
+                            Label("Import .fxpack", systemImage: "square.and.arrow.down")
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
 
                     Divider().background(Color.white.opacity(0.08))
@@ -1160,7 +1194,7 @@ public struct StudioWindowView: View {
                     }
                 }
 
-                sidebarSection("Hardware Controls") {
+                sidebarSection("AI Tracking, Gimbal & Hardware") {
                     if let snap = cameraVM.snapshot {
                         HStack {
                             Text(snap.model.displayName)
@@ -1174,6 +1208,168 @@ public struct StudioWindowView: View {
                                 .foregroundColor(cameraVM.isSimulated ? .secondary : brandGreen)
                         }
 
+                        // Video / AI Tracking Mode buttons
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 5), GridItem(.flexible(), spacing: 5)], spacing: 5) {
+                            ForEach(snap.availableVideoModes) { mode in
+                                let active = snap.videoMode == mode
+                                Button {
+                                    cameraVM.setVideoMode(active && mode != .normal ? .normal : mode)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: mode.symbolName)
+                                            .font(.caption2)
+                                        Text(mode.displayName)
+                                            .font(.caption2.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(active ? brandGreen : nil)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Toggle("AI Zoom & Auto Framing", isOn: Binding(
+                            get: { snap.aiZoomEnabled },
+                            set: { cameraVM.setAiZoom($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if snap.aiZoomEnabled {
+                            Picker("Framing", selection: Binding(
+                                get: { snap.compositionStyle },
+                                set: { cameraVM.setCompositionStyle($0) }
+                            )) {
+                                ForEach(CompositionStyle.selectableCases) { style in
+                                    Text(style.displayName).tag(style)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .controlSize(.small)
+                        }
+
+                        if snap.capabilities.supportTrackSpeed {
+                            HStack {
+                                Text("Track Speed")
+                                    .font(.caption)
+                                Spacer()
+                                Picker("Speed", selection: Binding(
+                                    get: { snap.trackSpeed },
+                                    set: { cameraVM.setTrackSpeed($0) }
+                                )) {
+                                    ForEach(TrackSpeed.allCases) { spd in
+                                        Text(spd.displayName).tag(spd)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 156)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Divider().background(Color.white.opacity(0.08))
+
+                        // Hand Gestures (explicit warning because open-palm waves toggle AI Tracking in firmware!)
+                        Toggle("Hand Gestures (✋ Track)", isOn: Binding(
+                            get: { snap.allGesturesEnabled },
+                            set: { cameraVM.setAllGestures($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if snap.allGesturesEnabled && snap.gestureEnabled("Palm") {
+                            HStack(spacing: 5) {
+                                Image(systemName: "hand.raised.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                Text("Palm gesture is ON — waving hands toggles AI Tracking on/off.")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                            }
+                        }
+
+                        if snap.allGesturesEnabled {
+                            HStack(spacing: 5) {
+                                studioGesturePill("✋ Track", key: "Palm", snap: snap)
+                                studioGesturePill("✌️ Board", key: "VShape", snap: snap)
+                                studioGesturePill("👆 Zoom", key: "LShape", snap: snap)
+                            }
+                        }
+
+                        Divider().background(Color.white.opacity(0.08))
+
+                        // Gimbal D-Pad + Zoom
+                        HStack(alignment: .center, spacing: 10) {
+                            if snap.capabilities.hasPhysicalGimbal {
+                                VStack(spacing: 3) {
+                                    HoldPTZButton(symbol: "chevron.up", onStart: { cameraVM.startRelativeMove(panDir: 0, tiltDir: -1) }, onStop: { cameraVM.stopRelativeMove() })
+                                    HStack(spacing: 3) {
+                                        HoldPTZButton(symbol: "chevron.left", onStart: { cameraVM.startRelativeMove(panDir: -1, tiltDir: 0) }, onStop: { cameraVM.stopRelativeMove() })
+                                        Button {
+                                            cameraVM.resetGimbal()
+                                        } label: {
+                                            Image(systemName: "house.fill")
+                                                .font(.caption2)
+                                                .frame(width: 28, height: 24)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .help("Center Gimbal & 1x Zoom")
+                                        HoldPTZButton(symbol: "chevron.right", onStart: { cameraVM.startRelativeMove(panDir: 1, tiltDir: 0) }, onStop: { cameraVM.stopRelativeMove() })
+                                    }
+                                    HoldPTZButton(symbol: "chevron.down", onStart: { cameraVM.startRelativeMove(panDir: 0, tiltDir: 1) }, onStop: { cameraVM.stopRelativeMove() })
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("Zoom")
+                                        .font(.caption)
+                                    Spacer()
+                                    Text(String(format: "%.1fx", cameraVM.zoomValue))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: $cameraVM.zoomValue, in: 1.0...4.0, step: 0.1) { editing in
+                                    if !editing {
+                                        cameraVM.setZoom(cameraVM.zoomValue)
+                                    }
+                                }
+                                .controlSize(.small)
+                                HStack(spacing: 4) {
+                                    ForEach([1.0, 2.0, 3.0, 4.0], id: \.self) { z in
+                                        Button("\(Int(z))x") {
+                                            cameraVM.setZoom(z)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .tint(abs(cameraVM.zoomValue - z) < 0.15 ? brandGreen : nil)
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider().background(Color.white.opacity(0.08))
+
+                        Toggle("HDR", isOn: Binding(
+                            get: { snap.hdrEnabled },
+                            set: { cameraVM.setHDR($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        Toggle("Auto Exposure", isOn: Binding(
+                            get: { snap.autoExposure },
+                            set: { cameraVM.setAutoExposure($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(snap.hdrEnabled)
+
                         if snap.capabilities.supportPrivacyMode {
                             Toggle("Camera Privacy Sleep", isOn: Binding(
                                 get: { snap.privacyMode },
@@ -1182,28 +1378,31 @@ public struct StudioWindowView: View {
                             .toggleStyle(.switch)
                             .controlSize(.small)
                         }
-
-                        Button {
-                            cameraVM.resetGimbal()
-                        } label: {
-                            Label("Center Gimbal", systemImage: "scope")
-                                .frame(maxWidth: .infinity)
+                    } else {
+                        Text("Hardware server offline. Click Refresh to reconnect.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("Reconnect Camera Server") {
+                            cameraVM.refreshOrReconnect()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                    } else {
-                        Text("Hardware server offline. Use Menu Bar popover to reconnect.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
-
-                    Text("Fine exposure, ISO, shutter, anti-flicker, tracking & presets live in the Menu Bar popover.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(12)
         }
+    }
+
+    private func studioGesturePill(_ title: String, key: String, snap: CameraStateSnapshot) -> some View {
+        let on = snap.gestureEnabled(key)
+        return Button(title) {
+            cameraVM.setGesture(key, enabled: !on)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .tint(on ? brandGreen : nil)
+        .frame(maxWidth: .infinity)
     }
 
     private func presetButton(

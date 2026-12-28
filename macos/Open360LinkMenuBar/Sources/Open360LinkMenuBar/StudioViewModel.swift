@@ -287,11 +287,13 @@ public final class StudioViewModel: ObservableObject {
         config.audioReactiveEnabled = enabled
         audioBeatEngine.sensitivity = config.audioReactiveSensitivity
         if enabled {
-            audioBeatEngine.start { [weak self] ok, err in
+            let source = config.audioBeatSource
+            audioBeatEngine.start(source: source) { [weak self] ok, err in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if ok {
-                        self.showStatus("Audio Beat Reactivity active (mic listening)")
+                        let label = source == .systemAudio ? "System Audio / Spotify" : "Microphone"
+                        self.showStatus("Audio Beat Reactivity active (\(label))")
                     } else {
                         self.config.audioReactiveEnabled = false
                         self.errorMessage = err ?? "Audio beat reactivity failed to start."
@@ -301,6 +303,60 @@ public final class StudioViewModel: ObservableObject {
         } else {
             audioBeatEngine.stop()
             audioBeatPulse = 0.0
+        }
+    }
+
+    public func setAudioBeatSource(_ source: AudioBeatSource) {
+        config.audioBeatSource = source
+        if config.audioReactiveEnabled {
+            setAudioReactiveEnabled(true)
+        }
+    }
+
+    // MARK: - Portable .fxpack Export / Import
+
+    public func exportFXPack() {
+        let panel = NSSavePanel()
+        panel.title = "Export Portable .fxpack Bundle"
+        panel.nameFieldStringValue = "\(config.creativeFXMode == .off ? "StudioLook" : config.creativeFXMode.displayName.replacingOccurrences(of: " ", with: "_")).fxpack"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, var url = panel.url else { return }
+        if url.pathExtension.lowercased() != "fxpack" {
+            url.appendPathExtension("fxpack")
+        }
+        let packName = url.deletingPathExtension().lastPathComponent
+        do {
+            _ = try FXPackManager.exportPack(name: packName, config: config, to: url)
+            showStatus("Exported .fxpack: \(url.lastPathComponent)")
+        } catch {
+            errorMessage = "Export .fxpack failed: \(error.localizedDescription)"
+        }
+    }
+
+    public func importFXPack() {
+        let panel = NSOpenPanel()
+        panel.title = "Import .fxpack Bundle"
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "fxpack") ?? .zip,
+            .zip,
+        ]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let imported = try FXPackManager.importPack(from: url)
+            let profileChanged = config.captureProfile != imported.config.captureProfile
+                || config.wireFormatPreference != imported.config.wireFormatPreference
+            config = imported.config
+            customPresets = presetStore.savePreset(name: imported.manifest.name, config: imported.config)
+            discoveredLUTs = presetStore.discoverLUTs()
+            discoveredBackgrounds = presetStore.discoverBackgrounds()
+            if profileChanged {
+                restartCaptureIfRunning()
+            }
+            showStatus("Imported .fxpack: \(imported.manifest.name)")
+        } catch {
+            errorMessage = "Import .fxpack failed: \(error.localizedDescription)"
         }
     }
 

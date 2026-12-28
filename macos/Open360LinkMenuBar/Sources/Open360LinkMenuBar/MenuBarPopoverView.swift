@@ -793,7 +793,7 @@ public struct MenuBarPopoverView: View {
 }
 
 /// Press-and-hold directional button that starts relative gimbal motion on mouse-down and stops on release.
-private struct HoldPTZButton: View {
+struct HoldPTZButton: View {
     let symbol: String
     let onStart: () -> Void
     let onStop: () -> Void
