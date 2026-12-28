@@ -952,11 +952,20 @@ func runCLI() async throws {
             for (i, pb) in frames.enumerated() {
                 group.enter()
                 let pts = CMTime(value: Int64(i), timescale: 60)
-                try pipeline.processPixelBufferPipelined(pb, config: pCfg, presentationTime: pts) { _ in
+                do {
+                    try pipeline.processPixelBufferPipelined(pb, config: pCfg, presentationTime: pts) { _ in
+                        group.leave()
+                    }
+                } catch {
                     group.leave()
+                    throw error
                 }
             }
-            group.wait()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                group.notify(queue: .global(qos: .userInteractive)) {
+                    continuation.resume()
+                }
+            }
             let pipeWallMs = (CFAbsoluteTimeGetCurrent() - tPipe0) * 1000.0
             let pipeFPS = pipeWallMs > 0 ? (Double(frames.count) * 1000.0 / pipeWallMs) : 0
             notes.append(String(format: "Pipelined 2-slot throughput for `%@`: %.1f FPS (%.2f ms/frame wall-clock over %d frames).", cfg.name, pipeFPS, pipeWallMs / Double(max(1, frames.count)), frames.count))
