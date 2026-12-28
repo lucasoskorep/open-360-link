@@ -20,10 +20,11 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
     private var _framesPublished: UInt64 = 0
     private var _lastError: String?
 
-    private typealias InitServerIMP = @convention(c) (AnyObject, Selector, NSString?, MTLDevice, NSDictionary?) -> AnyObject?
-    private typealias PublishFrameIMP = @convention(c) (AnyObject, Selector, MTLTexture, MTLCommandBuffer, CGRect, ObjCBool) -> Void
-    private typealias HasClientsIMP = @convention(c) (AnyObject, Selector) -> ObjCBool
-    private typealias StopIMP = @convention(c) (AnyObject, Selector) -> Void
+    private typealias AllocIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+    private typealias InitServerIMP = @convention(c) (UnsafeMutableRawPointer, Selector, NSString?, MTLDevice, NSDictionary?) -> Unmanaged<AnyObject>?
+    private typealias PublishFrameIMP = @convention(c) (UnsafeMutableRawPointer, Selector, MTLTexture, MTLCommandBuffer, CGRect, Int8) -> Void
+    private typealias HasClientsIMP = @convention(c) (UnsafeMutableRawPointer, Selector) -> Int8
+    private typealias StopIMP = @convention(c) (UnsafeMutableRawPointer, Selector) -> Void
 
     private var publishIMP: PublishFrameIMP?
     private var hasClientsIMP: HasClientsIMP?
@@ -84,7 +85,7 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
         let fn = hasClientsIMP
         lock.unlock()
         guard let obj, let fn else { return false }
-        return fn(obj, Self.selHasClients).boolValue
+        return fn(Unmanaged.passUnretained(obj).toOpaque(), Self.selHasClients) != 0
     }
 
     @discardableResult
@@ -131,8 +132,8 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
         lock.unlock()
 
         let region = CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
-        // Metal textures have top-left origin; Syphon/OBS expects bottom-left (flipped = true).
-        publish(obj, Self.selPublish, texture, commandBuffer, region, ObjCBool(true))
+        // Metal textures have top-left origin; Syphon/OBS expects bottom-left (flipped = 1).
+        publish(Unmanaged.passUnretained(obj).toOpaque(), Self.selPublish, texture, commandBuffer, region, 1)
     }
 
     // MARK: - Private Runtime Binding
@@ -156,7 +157,6 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
             return false
         }
 
-        typealias AllocIMP = @convention(c) (AnyClass, Selector) -> AnyObject?
         let allocImp = unsafeBitCast(method_getImplementation(allocFn), to: AllocIMP.self)
         guard let allocated = allocImp(serverClass, NSSelectorFromString("alloc")) else {
             _lastError = "Failed to allocate SyphonMetalServer"
@@ -164,7 +164,8 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
         }
 
         let initImp = unsafeBitCast(method_getImplementation(initMethod), to: InitServerIMP.self)
-        guard let initialized = initImp(allocated, Self.selInit, serverName as NSString, device, nil) as? NSObject else {
+        guard let initResult = initImp(allocated.toOpaque(), Self.selInit, serverName as NSString, device, nil),
+              let initialized = initResult.takeRetainedValue() as? NSObject else {
             _lastError = "SyphonMetalServer init returned nil"
             return false
         }
@@ -182,7 +183,7 @@ public final class SyphonMetalPublisher: MetalTextureSink, @unchecked Sendable {
 
     private func stopLocked() {
         if let obj = serverObject, let stopFn = stopIMP {
-            stopFn(obj, Self.selStop)
+            stopFn(Unmanaged.passUnretained(obj).toOpaque(), Self.selStop)
         }
         serverObject = nil
         activeDevice = nil
