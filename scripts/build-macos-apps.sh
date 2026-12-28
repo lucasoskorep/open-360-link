@@ -9,12 +9,14 @@ MODELS_DIR="$MB_PKG_DIR/Models"
 SHADER_SRC="$MB_PKG_DIR/Sources/Open360LinkVideoEngine/Shaders/MetalVideoShaders.metal"
 SIGN_IDENTITY="${OPEN_360_LINK_SIGN_IDENTITY:-Apple Development: Anthony Umeh (C6S3VF2A3C)}"
 INSTALL_TO_APPS=0
+INCLUDE_LEGACY_GUI=0
 
 for arg in "$@"; do
   case "$arg" in
     --install) INSTALL_TO_APPS=1 ;;
+    --with-legacy-gui) INCLUDE_LEGACY_GUI=1 ;;
     *)
-      echo "Usage: $0 [--install]" >&2
+      echo "Usage: $0 [--install] [--with-legacy-gui]" >&2
       exit 1
       ;;
   esac
@@ -35,7 +37,8 @@ fi
 echo "==> [3/6] Building SwiftPM release targets (open-360-link-ab + Open360LinkMenuBar)..."
 (cd "$MB_PKG_DIR" && swift build -c release)
 
-mkdir -p "$DIST_DIR"
+mkdir -p "$DIST_DIR" "$STUDIO_DIR/build"
+touch "$DIST_DIR/.metadata_never_index" "$STUDIO_DIR/build/.metadata_never_index"
 
 # Generate AppIcon.icns from assets/open-360-link.svg
 ICON_TMP="$(mktemp -d)"
@@ -217,15 +220,16 @@ PLIST
   codesign --force --deep --sign - "$STUDIO_APP"
 fi
 
-echo "==> [5/6] Packaging Open 360 Link.app (Rust Desktop GUI)..."
 GUI_APP="$DIST_DIR/Open 360 Link.app"
-rm -rf "$GUI_APP"
-mkdir -p "$GUI_APP/Contents/MacOS" "$GUI_APP/Contents/Resources"
-cp "$REPO_ROOT/target/release/open-360-link-gui" "$GUI_APP/Contents/MacOS/open-360-link-gui"
-chmod +x "$GUI_APP/Contents/MacOS/open-360-link-gui"
-[[ -f "$ICON_ICNS" ]] && cp "$ICON_ICNS" "$GUI_APP/Contents/Resources/AppIcon.icns"
+rm -rf "$GUI_APP" "$DIST_DIR/Open 360 Link Menu Bar.app"
+if [[ "$INCLUDE_LEGACY_GUI" -eq 1 ]]; then
+  echo "==> [5/6] Packaging Open 360 Link.app (Rust Desktop GUI)..."
+  mkdir -p "$GUI_APP/Contents/MacOS" "$GUI_APP/Contents/Resources"
+  cp "$REPO_ROOT/target/release/open-360-link-gui" "$GUI_APP/Contents/MacOS/open-360-link-gui"
+  chmod +x "$GUI_APP/Contents/MacOS/open-360-link-gui"
+  [[ -f "$ICON_ICNS" ]] && cp "$ICON_ICNS" "$GUI_APP/Contents/Resources/AppIcon.icns"
 
-cat > "$GUI_APP/Contents/Info.plist" <<'PLIST'
+  cat > "$GUI_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -260,7 +264,10 @@ cat > "$GUI_APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$GUI_APP"
+  codesign --force --deep --sign - "$GUI_APP"
+else
+  echo "==> [5/6] Skipping legacy Open 360 Link.app (pass --with-legacy-gui to include)."
+fi
 
 echo "==> [6/6] Installing open-360-link-ab CLI..."
 AB_BIN="$MB_PKG_DIR/.build/release/open-360-link-ab"
@@ -290,17 +297,38 @@ fi
 
 echo "==> Built bundles:"
 echo "  - $STUDIO_APP ($( [[ $USED_XCODE_SIGNED -eq 1 ]] && echo 'Team-signed + CameraExtension' || echo 'SwiftPM ad-hoc fallback' ))"
-echo "  - $GUI_APP"
+if [[ "$INCLUDE_LEGACY_GUI" -eq 1 ]]; then
+  echo "  - $GUI_APP"
+fi
 
 if [[ "$INSTALL_TO_APPS" -eq 1 ]]; then
   echo "==> Installing into /Applications..."
   pkill -TERM -x "Open 360 Link Studio" 2>/dev/null || true
+  pkill -TERM -x "open-360-link-gui" 2>/dev/null || true
   for _ in $(seq 1 20); do
     pgrep -x "Open 360 Link Studio" >/dev/null 2>&1 || break
     sleep 0.1
   done
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   rm -rf "/Applications/Open 360 Link Menu Bar.app" "/Applications/Open 360 Link Studio.app" "/Applications/Open 360 Link.app"
   ditto "$STUDIO_APP" "/Applications/Open 360 Link Studio.app"
-  ditto "$GUI_APP" "/Applications/Open 360 Link.app"
-  echo "==> Installed Open 360 Link Studio.app and Open 360 Link.app to /Applications."
+  if [[ "$INCLUDE_LEGACY_GUI" -eq 1 ]]; then
+    ditto "$GUI_APP" "/Applications/Open 360 Link.app"
+    echo "==> Installed Open 360 Link Studio.app and Open 360 Link.app to /Applications."
+  else
+    echo "==> Installed Open 360 Link Studio.app to /Applications."
+  fi
+  # Clean staging & DerivedData .app copies so macOS Spotlight / Applications Launcher never lists duplicates.
+  for dup in \
+    "$STUDIO_APP" \
+    "$GUI_APP" \
+    "$DIST_DIR/Open 360 Link Menu Bar.app" \
+    "$STUDIO_DIR/build/DerivedData/Build/Products/Release/Open 360 Link Studio.app" \
+    "$STUDIO_DIR/build/DerivedData/Build/Products/Debug/Open 360 Link Studio.app"; do
+    if [[ -d "$dup" ]]; then
+      "$LSREG" -u "$dup" >/dev/null 2>&1 || true
+      rm -rf "$dup"
+    fi
+  done
+  "$LSREG" -f "/Applications/Open 360 Link Studio.app" >/dev/null 2>&1 || true
 fi
