@@ -318,6 +318,23 @@ public enum CreativeFXBackdropMode: String, CaseIterable, Codable, Sendable, Ide
     }
 }
 
+/// Behind-subject depth-occluded overlay mode (rendered behind your silhouette and in front of the background).
+public enum BehindSubjectOverlayMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case off
+    case broadcastTitle
+    case webURL
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .broadcastTitle: return "3D Title Behind Head"
+        case .webURL: return "Web Alert URL (StreamElements / Twitch)"
+        }
+    }
+}
+
 /// Built-in or user-supplied 3D `.cube` color grading LUT.
 public enum CubeLUTChoice: Equatable, Hashable, Codable, Sendable {
     case none
@@ -412,6 +429,19 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
     public var creativeFXOutlineWidth: Float
     public var creativeFXGlowStrength: Float
 
+    // Audio / Mic Beat-Reactive FX modulation
+    public var audioReactiveEnabled: Bool
+    public var audioReactiveSensitivity: Float
+
+    // Behind-Subject Overlay (3D Title Behind Head or transparent StreamElements/Twitch Web URL)
+    public var behindOverlayMode: BehindSubjectOverlayMode
+    public var behindOverlayTitle: String
+    public var behindOverlaySubtitle: String
+    public var behindOverlayURL: String
+    public var behindOverlayVerticalPos: Float // 0.15 (top) .. 0.85 (bottom)
+    public var behindOverlayScale: Float       // 0.5 .. 1.6
+    public var behindOverlayOpacity: Float     // 0.0 .. 1.0
+
     // Inference cadence
     public var depthUpdateInterval: Int
     public var faceMaskUpdateInterval: Int
@@ -446,6 +476,15 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         creativeFXTrailDecay: Float = 0.84,
         creativeFXOutlineWidth: Float = 4.0,
         creativeFXGlowStrength: Float = 0.78,
+        audioReactiveEnabled: Bool = false,
+        audioReactiveSensitivity: Float = 0.75,
+        behindOverlayMode: BehindSubjectOverlayMode = .off,
+        behindOverlayTitle: String = "LIVE NOW",
+        behindOverlaySubtitle: String = "OPEN 360 LINK STUDIO",
+        behindOverlayURL: String = "",
+        behindOverlayVerticalPos: Float = 0.28,
+        behindOverlayScale: Float = 1.0,
+        behindOverlayOpacity: Float = 0.92,
         depthUpdateInterval: Int = 3,
         faceMaskUpdateInterval: Int = 3
     ) {
@@ -476,6 +515,15 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         self.creativeFXTrailDecay = creativeFXTrailDecay
         self.creativeFXOutlineWidth = creativeFXOutlineWidth
         self.creativeFXGlowStrength = creativeFXGlowStrength
+        self.audioReactiveEnabled = audioReactiveEnabled
+        self.audioReactiveSensitivity = audioReactiveSensitivity
+        self.behindOverlayMode = behindOverlayMode
+        self.behindOverlayTitle = behindOverlayTitle
+        self.behindOverlaySubtitle = behindOverlaySubtitle
+        self.behindOverlayURL = behindOverlayURL
+        self.behindOverlayVerticalPos = behindOverlayVerticalPos
+        self.behindOverlayScale = behindOverlayScale
+        self.behindOverlayOpacity = behindOverlayOpacity
         self.depthUpdateInterval = max(1, depthUpdateInterval)
         self.faceMaskUpdateInterval = max(1, faceMaskUpdateInterval)
     }
@@ -510,6 +558,15 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         self.creativeFXTrailDecay = try c.decodeIfPresent(Float.self, forKey: .creativeFXTrailDecay) ?? d.creativeFXTrailDecay
         self.creativeFXOutlineWidth = try c.decodeIfPresent(Float.self, forKey: .creativeFXOutlineWidth) ?? d.creativeFXOutlineWidth
         self.creativeFXGlowStrength = try c.decodeIfPresent(Float.self, forKey: .creativeFXGlowStrength) ?? d.creativeFXGlowStrength
+        self.audioReactiveEnabled = try c.decodeIfPresent(Bool.self, forKey: .audioReactiveEnabled) ?? d.audioReactiveEnabled
+        self.audioReactiveSensitivity = try c.decodeIfPresent(Float.self, forKey: .audioReactiveSensitivity) ?? d.audioReactiveSensitivity
+        self.behindOverlayMode = try c.decodeIfPresent(BehindSubjectOverlayMode.self, forKey: .behindOverlayMode) ?? d.behindOverlayMode
+        self.behindOverlayTitle = try c.decodeIfPresent(String.self, forKey: .behindOverlayTitle) ?? d.behindOverlayTitle
+        self.behindOverlaySubtitle = try c.decodeIfPresent(String.self, forKey: .behindOverlaySubtitle) ?? d.behindOverlaySubtitle
+        self.behindOverlayURL = try c.decodeIfPresent(String.self, forKey: .behindOverlayURL) ?? d.behindOverlayURL
+        self.behindOverlayVerticalPos = try c.decodeIfPresent(Float.self, forKey: .behindOverlayVerticalPos) ?? d.behindOverlayVerticalPos
+        self.behindOverlayScale = try c.decodeIfPresent(Float.self, forKey: .behindOverlayScale) ?? d.behindOverlayScale
+        self.behindOverlayOpacity = try c.decodeIfPresent(Float.self, forKey: .behindOverlayOpacity) ?? d.behindOverlayOpacity
         self.depthUpdateInterval = max(1, try c.decodeIfPresent(Int.self, forKey: .depthUpdateInterval) ?? d.depthUpdateInterval)
         self.faceMaskUpdateInterval = max(1, try c.decodeIfPresent(Int.self, forKey: .faceMaskUpdateInterval) ?? d.faceMaskUpdateInterval)
     }

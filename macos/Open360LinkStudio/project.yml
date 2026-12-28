@@ -40,6 +40,8 @@ targets:
       - sdk: Metal.framework
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
+      - sdk: WebKit.framework
+      - sdk: Network.framework
     settings:
       base:
         PRODUCT_NAME: "Open 360 Link Studio"

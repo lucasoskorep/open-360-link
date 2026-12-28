@@ -766,7 +766,52 @@ public struct StudioWindowView: View {
                         studioSlider("Trail Echo", value: $studioVM.config.creativeFXTrailDecay, in: 0.0...0.95, format: "%.0f%%", scale: 100)
                         studioSlider("Outline Width", value: $studioVM.config.creativeFXOutlineWidth, in: 1.0...12.0, format: "%.1fpx")
                         studioSlider("Glow Bloom", value: $studioVM.config.creativeFXGlowStrength, in: 0.0...1.0, format: "%.0f%%", scale: 100)
+
+                        Divider().background(Color.white.opacity(0.08))
+
+                        Toggle("Audio / Mic Beat Reactive", isOn: Binding(
+                            get: { studioVM.config.audioReactiveEnabled },
+                            set: { studioVM.setAudioReactiveEnabled($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        if studioVM.config.audioReactiveEnabled {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Beat Pulse")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text(String(format: "%.0f%%", studioVM.audioBeatPulse * 100))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(.cyan)
+                                }
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.white.opacity(0.1))
+                                        Capsule()
+                                            .fill(LinearGradient(colors: [.cyan, brandGreen, .pink], startPoint: .leading, endPoint: .trailing))
+                                            .frame(width: max(4, geo.size.width * CGFloat(studioVM.audioBeatPulse)))
+                                    }
+                                }
+                                .frame(height: 6)
+
+                                studioSlider(
+                                    "Mic Sensitivity",
+                                    value: Binding(
+                                        get: { studioVM.config.audioReactiveSensitivity },
+                                        set: { studioVM.updateAudioSensitivity($0) }
+                                    ),
+                                    in: 0.1...1.5,
+                                    format: "%.0f%%",
+                                    scale: 100
+                                )
+                            }
+                        }
                     }
+
+                    Divider().background(Color.white.opacity(0.08))
 
                     Toggle("OBS Syphon Alpha Output", isOn: Binding(
                         get: { studioVM.syphonEnabled },
@@ -782,6 +827,85 @@ public struct StudioWindowView: View {
                         Text("In OBS: add Syphon Client → select \"Open 360 Link Studio (Alpha)\" → enable Allow Transparency.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                    }
+                }
+
+                sidebarSection("Behind-Subject Overlay (AR)") {
+                    Picker("Layer", selection: $studioVM.config.behindOverlayMode) {
+                        ForEach(BehindSubjectOverlayMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    if studioVM.config.behindOverlayMode == .broadcastTitle {
+                        TextField("Headline (behind your head)", text: $studioVM.config.behindOverlayTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        TextField("Subtitle / Handle", text: $studioVM.config.behindOverlaySubtitle)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        studioSlider("Vertical Position", value: $studioVM.config.behindOverlayVerticalPos, in: 0.15...0.85, format: "%.0f%%", scale: 100)
+                        studioSlider("Title Scale", value: $studioVM.config.behindOverlayScale, in: 0.5...1.6, format: "%.2fx")
+                        studioSlider("Opacity", value: $studioVM.config.behindOverlayOpacity, in: 0.1...1.0, format: "%.0f%%", scale: 100)
+                    } else if studioVM.config.behindOverlayMode == .webURL {
+                        TextField("https://streamelements.com/overlay/…", text: $studioVM.config.behindOverlayURL)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                        studioSlider("Opacity", value: $studioVM.config.behindOverlayOpacity, in: 0.1...1.0, format: "%.0f%%", scale: 100)
+                        Text("Renders transparent browser alerts/chat behind your head & shoulders at 15 fps.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                sidebarSection("Twitch / Kick / Stream Deck API") {
+                    Toggle("Local Webhook Server (:\(studioVM.fxServerPort))", isOn: Binding(
+                        get: { studioVM.fxServerRunning },
+                        set: { studioVM.setFXServerEnabled($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            studioVM.triggerDemoSubBurst()
+                        } label: {
+                            Label("Test 5s Sub Burst", systemImage: "sparkles")
+                                .font(.caption2.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.pink)
+                        .controlSize(.small)
+
+                        Button {
+                            studioVM.copyWebhookCurlCommand()
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Copy POST /fx/burst curl command for Stream Deck / Streamer.bot")
+                    }
+
+                    if let burst = studioVM.activeBurstLabel {
+                        HStack {
+                            Text("Active Burst: \(burst)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.pink)
+                            Spacer()
+                            Button("Cancel") { studioVM.restoreFromBurst() }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                        }
+                    }
+
+                    if studioVM.fxServerRunning {
+                        Text("POST http://127.0.0.1:\(studioVM.fxServerPort)/fx/burst  •  /fx/preset  •  /overlay/text")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
                 }
 

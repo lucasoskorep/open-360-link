@@ -36,6 +36,8 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("Network"),
             ]
         ),
         .executableTarget(

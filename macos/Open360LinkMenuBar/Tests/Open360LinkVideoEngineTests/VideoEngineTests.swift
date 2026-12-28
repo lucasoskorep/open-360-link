@@ -1132,4 +1132,159 @@ final class VideoEngineTests: XCTestCase {
         XCTAssertEqual(publisher.framesPublished, 3)
         XCTAssertNil(publisher.lastError)
     }
+
+    func testBehindSubjectOverlayOccludesForegroundAndShowsInBackground() throws {
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let pb = try gen.makeFrame(frameIndex: 2)
+        let engine: MattingEngineChoice = MattingEngineChoice.visionForegroundInstance.isAvailable
+            ? .visionForegroundInstance
+            : (MattingEngineChoice.rvm512x288.isAvailable ? .rvm512x288 : .visionFast)
+
+        let baseCfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: engine,
+            backgroundStyle: .none,
+            guidedFilterEnabled: false,
+            temporalEMAEnabled: false,
+            spillRemovalEnabled: false,
+            sharpenAmount: 0,
+            lutChoice: .none,
+            comparisonMode: .processed,
+            behindOverlayMode: .off
+        )
+        let baseOut = try pipeline.processPixelBuffer(pb, config: baseCfg, presentationTime: .zero)
+        let baseRGB = QualityMetrics.extractRGB(from: baseOut.texture)
+
+        var ovCfg = baseCfg
+        ovCfg.behindOverlayMode = .broadcastTitle
+        ovCfg.behindOverlayTitle = "LIVE ON KICK"
+        ovCfg.behindOverlaySubtitle = "BEHIND HEAD TEST"
+        ovCfg.behindOverlayVerticalPos = 0.25
+        ovCfg.behindOverlayScale = 1.2
+        ovCfg.behindOverlayOpacity = 1.0
+
+        let ovOut = try pipeline.processPixelBuffer(pb, config: ovCfg, presentationTime: CMTime(value: 1, timescale: 60))
+        let ovRGB = QualityMetrics.extractRGB(from: ovOut.texture)
+        XCTAssertEqual(ovRGB.count, baseRGB.count)
+        XCTAssertTrue(ovRGB.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+
+        // Verify background region changed visibly where title rendered, while foreground pixels stay occluded
+        let alphaVals = QualityMetrics.extractSingleChannel(from: try XCTUnwrap(ovOut.alphaTextureA))
+        var bgDiffSum: Float = 0
+        var bgCount = 0
+        var fgDiffSum: Float = 0
+        var fgCount = 0
+        for px in 0..<alphaVals.count {
+            let diff = abs(ovRGB[px * 3] - baseRGB[px * 3])
+                + abs(ovRGB[px * 3 + 1] - baseRGB[px * 3 + 1])
+                + abs(ovRGB[px * 3 + 2] - baseRGB[px * 3 + 2])
+            if alphaVals[px] < 0.05 {
+                bgDiffSum += diff
+                bgCount += 1
+            } else if alphaVals[px] > 0.95 {
+                fgDiffSum += diff
+                fgCount += 1
+            }
+        }
+        XCTAssertGreaterThan(bgCount, 100)
+        XCTAssertGreaterThan(bgDiffSum / Float(max(1, bgCount)), 0.005, "Behind-subject title should visibly draw into background")
+        if fgCount > 100 {
+            XCTAssertLessThan(fgDiffSum / Float(fgCount), 0.02, "Foreground silhouette should occlude the behind-subject overlay")
+        }
+    }
+
+    func testAudioBeatReactiveEngineEnvelopeRespondsToPeaksAndDecays() {
+        let engine = AudioBeatReactiveEngine()
+        engine.sensitivity = 1.0
+
+        let silence = [Float](repeating: 0.001, count: 1024)
+        _ = silence.withUnsafeBufferPointer { engine.processSamples($0) }
+        XCTAssertLessThan(engine.currentPulse, 0.05)
+
+        // Feed loud beat burst (0.65 amplitude sine)
+        let beat = (0..<1024).map { i -> Float in
+            0.65 * sin(Float(i) * 0.15)
+        }
+        let peakPulse = beat.withUnsafeBufferPointer { engine.processSamples($0) }
+        XCTAssertGreaterThan(peakPulse, 0.45, "Loud beat burst should drive pulse high (got \(peakPulse))")
+
+        // Feed consecutive silence frames and confirm smooth decay
+        var decayed = peakPulse
+        for _ in 0..<15 {
+            decayed = silence.withUnsafeBufferPointer { engine.processSamples($0) }
+        }
+        XCTAssertLessThan(decayed, peakPulse * 0.25, "Pulse should decay cleanly on silence (got \(decayed))")
+    }
+
+    func testFXTriggerServerHTTPHealthAndBurstRoundtrip() throws {
+        let server = FXTriggerServer(port: 0)
+        let burstExp = expectation(description: "burst callback fired")
+        let textExp = expectation(description: "overlay text callback fired")
+
+        final class CaptureBox: @unchecked Sendable {
+            var burst: FXBurstRequest?
+            var overlay: OverlayTextRequest?
+        }
+        let box = CaptureBox()
+
+        server.onTriggerBurst = { req in
+            box.burst = req
+            burstExp.fulfill()
+        }
+        server.onSetOverlayText = { req in
+            box.overlay = req
+            textExp.fulfill()
+        }
+        try server.start()
+        defer { server.stop() }
+        XCTAssertTrue(server.isRunning)
+        XCTAssertGreaterThan(server.port, 0)
+
+        let base = "http://127.0.0.1:\(server.port)"
+
+        // 1. GET /health
+        let healthExp = expectation(description: "GET /health")
+        URLSession.shared.dataTask(with: URL(string: "\(base)/health")!) { data, resp, err in
+            XCTAssertNil(err)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            if let data, let snap = try? JSONDecoder().decode(FXTriggerHealthSnapshot.self, from: data) {
+                XCTAssertTrue(snap.ok)
+            } else {
+                XCTFail("Failed to decode health JSON")
+            }
+            healthExp.fulfill()
+        }.resume()
+
+        // 2. POST /fx/burst
+        var burstReq = URLRequest(url: URL(string: "\(base)/fx/burst")!)
+        burstReq.httpMethod = "POST"
+        burstReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        burstReq.httpBody = Data(#"{"mode":"rgbMotionSplit","palette":"goldFire","duration":4.5,"bannerText":"SUB HYPE!"}"#.utf8)
+        let burstHTTPExp = expectation(description: "POST /fx/burst HTTP 200")
+        URLSession.shared.dataTask(with: burstReq) { _, resp, err in
+            XCTAssertNil(err)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            burstHTTPExp.fulfill()
+        }.resume()
+
+        // 3. POST /overlay/text
+        var textReq = URLRequest(url: URL(string: "\(base)/overlay/text")!)
+        textReq.httpMethod = "POST"
+        textReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        textReq.httpBody = Data(#"{"title":"RAID INCOMING","subtitle":"100 VIEWERS","duration":6}"#.utf8)
+        let textHTTPExp = expectation(description: "POST /overlay/text HTTP 200")
+        URLSession.shared.dataTask(with: textReq) { _, resp, err in
+            XCTAssertNil(err)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            textHTTPExp.fulfill()
+        }.resume()
+
+        wait(for: [healthExp, burstHTTPExp, textHTTPExp, burstExp, textExp], timeout: 5.0)
+        XCTAssertEqual(box.burst?.mode, .rgbMotionSplit)
+        XCTAssertEqual(box.burst?.palette, .goldFire)
+        XCTAssertEqual(box.burst?.bannerText, "SUB HYPE!")
+        XCTAssertEqual(box.overlay?.title, "RAID INCOMING")
+        XCTAssertEqual(box.overlay?.subtitle, "100 VIEWERS")
+    }
 }

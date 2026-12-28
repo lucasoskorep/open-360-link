@@ -101,6 +101,11 @@ private struct CreativeFXParams {
     var backdropMode: Int32
     var outlineWidthPx: Float
     var glowStrength: Float
+    var audioPulse: Float
+}
+
+private struct BehindOverlayParams {
+    var opacity: Float
 }
 
 private struct TransparentOutputParams {
@@ -180,6 +185,7 @@ public final class MetalVideoPipeline {
     private let pUpdateAlphaTrail: MTLComputePipelineState
     private let pCreativeFXComposite: MTLComputePipelineState
     private let pRGBAToBGRAPreserveAlpha: MTLComputePipelineState
+    private let pBehindSubjectOverlay: MTLComputePipelineState
 
     // Backends
     private var primaryBackend: MattingBackend?
@@ -188,6 +194,7 @@ public final class MetalVideoPipeline {
     private var secondaryChoice: MattingEngineChoice = .off
     private let depthBackend = CoreMLDepthBackend()
     private let faceMaskGenerator = FaceMaskGenerator()
+    private let behindOverlayRenderer = BehindSubjectOverlayRenderer()
 
     // Cached LUTs and custom backdrops
     private var cachedLUTChoice: CubeLUTChoice?
@@ -240,6 +247,7 @@ public final class MetalVideoPipeline {
     private var fxAlphaLag1Tex: MTLTexture?
     private var fxAlphaLag2Tex: MTLTexture?
     private var fxOutTex: MTLTexture?
+    private var behindOverlayOutTex: MTLTexture?
     private var syphonOutTex: MTLTexture?
     private var finalABTex: MTLTexture?
     private var scaledOutTex: MTLTexture?
@@ -314,6 +322,7 @@ public final class MetalVideoPipeline {
         self.pUpdateAlphaTrail = try Self.makePipeline(device: dev, library: library, name: "updateAlphaTrail")
         self.pCreativeFXComposite = try Self.makePipeline(device: dev, library: library, name: "creativeFXComposite")
         self.pRGBAToBGRAPreserveAlpha = try Self.makePipeline(device: dev, library: library, name: "rgbaToBGRAPreserveAlpha")
+        self.pBehindSubjectOverlay = try Self.makePipeline(device: dev, library: library, name: "compositeBehindSubjectOverlay")
 
         let d1 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
         d1.usage = [.shaderRead]
@@ -376,7 +385,8 @@ public final class MetalVideoPipeline {
         config: VideoPipelineConfig = .default,
         presentationTime: CMTime = .zero,
         sink: (any VideoFrameSink)? = nil,
-        metalSink: (any MetalTextureSink)? = nil
+        metalSink: (any MetalTextureSink)? = nil,
+        audioPulse: Float = 0.0
     ) throws -> ProcessedFrameOutput {
         lock.lock()
         defer { lock.unlock() }
@@ -387,6 +397,7 @@ public final class MetalVideoPipeline {
             presentationTime: presentationTime,
             sink: sink,
             metalSink: metalSink,
+            audioPulse: audioPulse,
             slot: 0,
             pipelinedCompletion: nil
         ) else {
@@ -404,6 +415,7 @@ public final class MetalVideoPipeline {
         presentationTime: CMTime = .zero,
         sink: (any VideoFrameSink)? = nil,
         metalSink: (any MetalTextureSink)? = nil,
+        audioPulse: Float = 0.0,
         onComplete: @escaping (Result<ProcessedFrameOutput, Error>) -> Void
     ) throws {
         lock.lock()
@@ -426,6 +438,7 @@ public final class MetalVideoPipeline {
             presentationTime: presentationTime,
             sink: sink,
             metalSink: metalSink,
+            audioPulse: audioPulse,
             slot: slot,
             pipelinedCompletion: onComplete
         )
@@ -438,6 +451,7 @@ public final class MetalVideoPipeline {
         presentationTime: CMTime,
         sink: (any VideoFrameSink)?,
         metalSink: (any MetalTextureSink)?,
+        audioPulse: Float,
         slot: Int,
         pipelinedCompletion: ((Result<ProcessedFrameOutput, Error>) -> Void)?
     ) throws -> ProcessedFrameOutput? {
@@ -1044,7 +1058,8 @@ public final class MetalVideoPipeline {
                 palette: config.creativeFXPalette.shaderIndex,
                 backdropMode: config.creativeFXBackdropMode.shaderIndex,
                 outlineWidthPx: config.creativeFXOutlineWidth,
-                glowStrength: config.creativeFXGlowStrength
+                glowStrength: config.creativeFXGlowStrength,
+                audioPulse: config.audioReactiveEnabled ? max(0.0, min(1.0, audioPulse)) : 0.0
             )
             let lag1 = hasFXTrailHistory ? fxAlphaLag1Tex! : alphaA
             let lag2 = hasFXTrailHistory ? fxAlphaLag2Tex! : alphaA
@@ -1065,6 +1080,29 @@ public final class MetalVideoPipeline {
             }
         }
 
+        // Stage 6c: Behind-Subject Depth-Occluded Overlay (3D Title Behind Head or StreamElements/Twitch Web URL)
+        let overlayStageOut: MTLTexture
+        let allowBehindOverlay = (config.behindOverlayMode != .off)
+            && !(runCreativeFX && config.creativeFXBackdropMode == .transparentAlpha)
+        if allowBehindOverlay,
+           let alphaA = finalAlphaA,
+           let overlayTex = behindOverlayRenderer.currentTexture(device: device, width: workW, height: workH, config: config) {
+            behindOverlayOutTex = try ensureTex(behindOverlayOutTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+            var ovParams = BehindOverlayParams(opacity: config.behindOverlayOpacity)
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pBehindSubjectOverlay,
+                textures: [fxOut, fxOut, overlayTex, alphaA, behindOverlayOutTex!],
+                bytes: &ovParams,
+                byteLength: MemoryLayout<BehindOverlayParams>.stride,
+                width: workW,
+                height: workH
+            )
+            overlayStageOut = behindOverlayOutTex!
+        } else {
+            overlayStageOut = fxOut
+        }
+
         // Stage 7: Preview / A/B Comparison compositor (bypass in .processed mode!)
         let abOut: MTLTexture
         if config.comparisonMode != .processed {
@@ -1078,8 +1116,8 @@ public final class MetalVideoPipeline {
                 pipeline: pABComparison,
                 textures: [
                     curWorkRawTex,
-                    fxOut,
-                    needDual ? compBOut : fxOut,
+                    overlayStageOut,
+                    needDual ? compBOut : overlayStageOut,
                     finalAlphaA ?? dummySingleTex,
                     finalABTex!,
                 ],
@@ -1090,7 +1128,7 @@ public final class MetalVideoPipeline {
             )
             abOut = finalABTex!
         } else {
-            abOut = fxOut
+            abOut = overlayStageOut
         }
 
         // Stage 8: Optional MetalFX 1080p -> 4K upscale

@@ -103,6 +103,11 @@ struct CreativeFXParams {
     int backdropMode;  // 0=darkVoid, 1=keepBackground, 2=transparentAlpha
     float outlineWidthPx;
     float glowStrength;
+    float audioPulse;  // 0..1 live mic/music beat envelope
+};
+
+struct BehindOverlayParams {
+    float opacity;     // 0..1
 };
 
 struct TransparentOutputParams {
@@ -1029,9 +1034,10 @@ kernel void creativeFXComposite(
     float aCur = clamp(alphaCurTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
     float aTrail = clamp(trailTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
 
-    float radPx = clamp(params.outlineWidthPx, 1.0f, 14.0f);
+    float pulse = clamp(params.audioPulse, 0.0f, 1.0f);
+    float radPx = clamp(params.outlineWidthPx * (1.0f + pulse * 0.85f), 1.0f, 16.0f);
     float2 radUV = radPx / res;
-    float2 haloUV = (radPx * 2.4f) / res;
+    float2 haloUV = (radPx * (2.4f + pulse * 0.9f)) / res;
 
     // 8-direction morphological edge & soft outer bloom glow
     float maxA = aCur;
@@ -1057,7 +1063,7 @@ kernel void creativeFXComposite(
     float edgeRing = clamp(maxA - minA, 0.0f, 1.0f);
     float motionTrail = clamp(aTrail - aCur, 0.0f, 1.0f);
     float outerHalo = clamp(glowAccum - aCur * 0.85f, 0.0f, 1.0f);
-    float glow = clamp(params.glowStrength, 0.0f, 1.0f);
+    float glow = clamp(params.glowStrength + pulse * 0.45f, 0.0f, 1.35f);
 
     float3 outRGB = baseRGB;
     float outAlpha = 1.0f;
@@ -1068,9 +1074,9 @@ kernel void creativeFXComposite(
         float3 bgRGB = (params.backdropMode == 1) ? baseRGB : darkCanvas;
         float3 subjRGB = (params.backdropMode == 1) ? baseRGB : mix(bgRGB, fgRGB, aCur);
 
-        // Map trail age + fringe transition across palette
-        float uTrail = clamp(aTrail * 0.85f + edgeRing * 0.35f, 0.0f, 1.0f);
-        float3 neonEdgeColor = creativeFXPaletteColor(params.palette, 0.85f - edgeRing * 0.35f);
+        // Map trail age + fringe transition across palette (subtly hue-modulated on audio peaks)
+        float uTrail = clamp(fract(aTrail * 0.85f + edgeRing * 0.35f + pulse * 0.18f), 0.0f, 1.0f);
+        float3 neonEdgeColor = creativeFXPaletteColor(params.palette, fract(0.85f - edgeRing * 0.35f + pulse * 0.22f));
         float3 neonTrailColor = creativeFXPaletteColor(params.palette, uTrail);
 
         float edgeIntensity = smoothstep(0.06f, 0.72f, edgeRing);
@@ -1166,4 +1172,38 @@ kernel void rgbaToBGRAPreserveAlpha(
     }
     float3 rgb = (params.premultiply != 0u) ? (c.rgb * alpha) : c.rgb;
     outTex.write(float4(clamp(rgb, 0.0f, 1.0f), clamp(alpha, 0.0f, 1.0f)), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Behind-Subject Depth-Occluded Overlay Compositor
+//     Sandwiches a premultiplied BGRA overlay texture BEHIND the foreground matte:
+//     bgWithOverlay = overlay.rgb + bg.rgb * (1 - overlay.a), then out = mix(bgWithOverlay, fg, alpha)
+// ---------------------------------------------------------------------------
+
+kernel void compositeBehindSubjectOverlay(
+    texture2d<float, access::read> baseCompTex [[texture(0)]],
+    texture2d<float, access::read> fgTex [[texture(1)]],
+    texture2d<float, access::sample> overlayTex [[texture(2)]],
+    texture2d<float, access::read> alphaTex [[texture(3)]],
+    texture2d<float, access::write> outTex [[texture(4)]],
+    constant BehindOverlayParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+    float4 baseC = baseCompTex.read(gid);
+    float3 fgRGB = fgTex.read(gid).rgb;
+    float alpha = clamp(alphaTex.read(gid).r, 0.0f, 1.0f);
+    float4 ov = overlayTex.sample(linearClampSampler, uv);
+
+    // Premultiplied over-compositing of overlay onto background, occluded by foreground alpha.
+    float ovA = clamp(ov.a * clamp(params.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
+    float3 ovRGBPremul = clamp(ov.rgb * clamp(params.opacity, 0.0f, 1.0f), 0.0f, 1.0f);
+
+    float3 bgWithOv = clamp(ovRGBPremul + baseC.rgb * (1.0f - ovA), 0.0f, 1.0f);
+    float3 result = mix(bgWithOv, fgRGB, alpha);
+    outTex.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), gid);
 }

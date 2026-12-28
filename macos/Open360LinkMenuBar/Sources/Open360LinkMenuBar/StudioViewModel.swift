@@ -24,6 +24,7 @@ private final class StudioRuntimeState: @unchecked Sendable {
     var sinkEnabled: Bool = false
     var syphonSink: SyphonMetalPublisher?
     var syphonEnabled: Bool = false
+    var audioBeatEngine: AudioBeatReactiveEngine?
     var recorder: VideoToolboxRecorder?
     var recordingStartPTS: CMTime?
     var inFlightFrames: Int = 0
@@ -73,9 +74,19 @@ public final class StudioViewModel: ObservableObject {
             syphonPublisher.wantsTransparentAlpha = syphonTransparentCutout
         }
     }
+    @Published public var audioBeatPulse: Float = 0.0
+    @Published public var fxServerRunning: Bool = false
+    @Published public var fxServerPort: UInt16 = FXTriggerServer.defaultPort
+    @Published public var activeBurstLabel: String?
 
     public let frameBuffer = PreviewFrameBuffer()
     private let syphonPublisher = SyphonMetalPublisher()
+    private let audioBeatEngine = AudioBeatReactiveEngine()
+    private let fxTriggerServer = FXTriggerServer()
+    private var preBurstConfig: VideoPipelineConfig?
+    private var burstRestoreTask: Task<Void, Never>?
+    private var overlayRestoreTask: Task<Void, Never>?
+    private var preOverlayState: (mode: BehindSubjectOverlayMode, title: String, subtitle: String)?
 
     private let captureEngine = CaptureSessionEngine()
     private let presetStore = StudioPresetStore()
@@ -103,11 +114,17 @@ public final class StudioViewModel: ObservableObject {
 
         // Mirror StudioHostBridge virtual camera sink into thread-safe runtime state
         let bridge = StudioHostBridge.shared
+        audioBeatEngine.sensitivity = config.audioReactiveSensitivity
         runtime.withLock {
             $0.sink = bridge.videoFrameSink
             $0.sinkEnabled = bridge.virtualCameraEnabled
             $0.syphonSink = syphonPublisher
             $0.syphonEnabled = false
+            $0.audioBeatEngine = audioBeatEngine
+        }
+        wireFXTriggerServerCallbacks()
+        if config.audioReactiveEnabled {
+            setAudioReactiveEnabled(true)
         }
         bridge.$virtualCameraEnabled
             .receive(on: RunLoop.main)
@@ -264,6 +281,227 @@ public final class StudioViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Audio Beat-Reactive Modulation
+
+    public func setAudioReactiveEnabled(_ enabled: Bool) {
+        config.audioReactiveEnabled = enabled
+        audioBeatEngine.sensitivity = config.audioReactiveSensitivity
+        if enabled {
+            audioBeatEngine.start { [weak self] ok, err in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if ok {
+                        self.showStatus("Audio Beat Reactivity active (mic listening)")
+                    } else {
+                        self.config.audioReactiveEnabled = false
+                        self.errorMessage = err ?? "Audio beat reactivity failed to start."
+                    }
+                }
+            }
+        } else {
+            audioBeatEngine.stop()
+            audioBeatPulse = 0.0
+        }
+    }
+
+    public func updateAudioSensitivity(_ value: Float) {
+        config.audioReactiveSensitivity = value
+        audioBeatEngine.sensitivity = value
+    }
+
+    // MARK: - Twitch / Kick / Stream Deck Local HTTP FX Trigger Server
+
+    public func setFXServerEnabled(_ enabled: Bool) {
+        if enabled {
+            do {
+                try fxTriggerServer.start()
+                fxServerRunning = fxTriggerServer.isRunning
+                fxServerPort = fxTriggerServer.port
+                showStatus("FX Webhook Server listening on http://127.0.0.1:\(fxServerPort)")
+            } catch {
+                fxServerRunning = false
+                errorMessage = "FX Webhook Server failed: \(error.localizedDescription)"
+            }
+        } else {
+            fxTriggerServer.stop()
+            fxServerRunning = false
+            showStatus("FX Webhook Server stopped")
+        }
+    }
+
+    public func triggerDemoSubBurst() {
+        triggerFXBurst(FXBurstRequest(
+            mode: .neonFringeTrail,
+            palette: .cyberpunkSpectrum,
+            backdropMode: syphonEnabled ? .transparentAlpha : nil,
+            duration: 5.0,
+            trailDecay: 0.91,
+            outlineWidth: 6.0,
+            glowStrength: 0.96,
+            bannerText: "NEW SUBSCRIBER!",
+            bannerSubtitle: "LIVE STREAM ALERT BURST"
+        ))
+    }
+
+    public func triggerFXBurst(_ request: FXBurstRequest) {
+        if preBurstConfig == nil {
+            preBurstConfig = config
+        }
+        burstRestoreTask?.cancel()
+
+        let mode = request.mode ?? .neonFringeTrail
+        config.comparisonMode = .processed
+        config.creativeFXMode = mode
+        if let palette = request.palette { config.creativeFXPalette = palette }
+        if let backdrop = request.backdropMode { config.creativeFXBackdropMode = backdrop }
+        if let decay = request.trailDecay { config.creativeFXTrailDecay = max(0, min(0.95, decay)) }
+        if let width = request.outlineWidth { config.creativeFXOutlineWidth = max(1, min(12, width)) }
+        if let glow = request.glowStrength { config.creativeFXGlowStrength = max(0, min(1, glow)) }
+
+        if let banner = request.bannerText, !banner.isEmpty {
+            config.behindOverlayMode = .broadcastTitle
+            config.behindOverlayTitle = banner
+            if let sub = request.bannerSubtitle {
+                config.behindOverlaySubtitle = sub
+            }
+        }
+
+        let dur = max(0.5, min(60.0, request.duration ?? 5.0))
+        activeBurstLabel = "\(mode.displayName) (\(String(format: "%.0fs", dur)))"
+        showStatus("FX Burst: \(mode.displayName) for \(String(format: "%.1fs", dur))")
+
+        burstRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(dur * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.restoreFromBurst()
+        }
+    }
+
+    public func applyTriggerPreset(_ request: FXBurstRequest) {
+        burstRestoreTask?.cancel()
+        preBurstConfig = nil
+        activeBurstLabel = nil
+
+        if let mode = request.mode { config.creativeFXMode = mode }
+        if let palette = request.palette { config.creativeFXPalette = palette }
+        if let backdrop = request.backdropMode { config.creativeFXBackdropMode = backdrop }
+        if let decay = request.trailDecay { config.creativeFXTrailDecay = max(0, min(0.95, decay)) }
+        if let width = request.outlineWidth { config.creativeFXOutlineWidth = max(1, min(12, width)) }
+        if let glow = request.glowStrength { config.creativeFXGlowStrength = max(0, min(1, glow)) }
+        if let banner = request.bannerText {
+            config.behindOverlayMode = banner.isEmpty ? .off : .broadcastTitle
+            config.behindOverlayTitle = banner
+        }
+        if let sub = request.bannerSubtitle {
+            config.behindOverlaySubtitle = sub
+        }
+        showStatus("Webhook applied FX preset: \(config.creativeFXMode.displayName)")
+    }
+
+    public func restoreFromBurst() {
+        burstRestoreTask?.cancel()
+        burstRestoreTask = nil
+        if let saved = preBurstConfig {
+            config = saved
+            preBurstConfig = nil
+        } else {
+            config.creativeFXMode = .off
+        }
+        activeBurstLabel = nil
+    }
+
+    public func applyOverlayTextRequest(_ request: OverlayTextRequest) {
+        if preOverlayState == nil && request.duration != nil {
+            preOverlayState = (config.behindOverlayMode, config.behindOverlayTitle, config.behindOverlaySubtitle)
+        }
+        overlayRestoreTask?.cancel()
+
+        if request.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            config.behindOverlayMode = .off
+            preOverlayState = nil
+            return
+        }
+
+        config.behindOverlayMode = .broadcastTitle
+        config.behindOverlayTitle = request.title
+        if let sub = request.subtitle {
+            config.behindOverlaySubtitle = sub
+        }
+        showStatus("Behind-Subject Title: \(request.title)")
+
+        if let dur = request.duration, dur > 0 {
+            overlayRestoreTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(min(120.0, dur) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                if let prev = self.preOverlayState {
+                    self.config.behindOverlayMode = prev.mode
+                    self.config.behindOverlayTitle = prev.title
+                    self.config.behindOverlaySubtitle = prev.subtitle
+                    self.preOverlayState = nil
+                } else {
+                    self.config.behindOverlayMode = .off
+                }
+            }
+        }
+    }
+
+    public func copyWebhookCurlCommand() {
+        let cmd = """
+        curl -X POST http://127.0.0.1:\(fxServerPort)/fx/burst -H 'Content-Type: application/json' -d '{"mode":"neonFringeTrail","palette":"cyberpunkSpectrum","duration":5,"bannerText":"NEW SUB!"}'
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        showStatus("Copied Twitch / Stream Deck webhook curl to clipboard")
+    }
+
+    private func wireFXTriggerServerCallbacks() {
+        fxTriggerServer.onGetHealth = { [weak self] in
+            guard let self else {
+                return FXTriggerHealthSnapshot(
+                    port: FXTriggerServer.defaultPort,
+                    creativeFXMode: "off",
+                    creativeFXPalette: "cyberpunkSpectrum",
+                    behindOverlayMode: "off",
+                    burstActive: false,
+                    audioReactiveEnabled: false,
+                    audioPulse: 0
+                )
+            }
+            let snap = self.runtime.withLock { state -> (VideoPipelineConfig, Float) in
+                (state.config, state.audioBeatEngine?.currentPulse ?? 0)
+            }
+            return FXTriggerHealthSnapshot(
+                port: self.fxTriggerServer.port,
+                creativeFXMode: snap.0.creativeFXMode.rawValue,
+                creativeFXPalette: snap.0.creativeFXPalette.rawValue,
+                behindOverlayMode: snap.0.behindOverlayMode.rawValue,
+                burstActive: false,
+                audioReactiveEnabled: snap.0.audioReactiveEnabled,
+                audioPulse: snap.1
+            )
+        }
+        fxTriggerServer.onTriggerBurst = { [weak self] req in
+            Task { @MainActor [weak self] in
+                self?.triggerFXBurst(req)
+            }
+        }
+        fxTriggerServer.onSetPreset = { [weak self] req in
+            Task { @MainActor [weak self] in
+                self?.applyTriggerPreset(req)
+            }
+        }
+        fxTriggerServer.onResetFX = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.restoreFromBurst()
+            }
+        }
+        fxTriggerServer.onSetOverlayText = { [weak self] req in
+            Task { @MainActor [weak self] in
+                self?.applyOverlayTextRequest(req)
+            }
+        }
+    }
+
     public func stopCapture() {
         syntheticTimer?.cancel()
         syntheticTimer = nil
@@ -340,10 +578,11 @@ public final class StudioViewModel: ObservableObject {
         processingQueue.async { [weak self] in
             guard let self else { return }
 
-            let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, (any MetalTextureSink)?, VideoToolboxRecorder?) in
+            let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, (any MetalTextureSink)?, VideoToolboxRecorder?, Float) in
                 let sink = state.sinkEnabled ? state.sink : nil
                 let mSink: (any MetalTextureSink)? = state.syphonEnabled ? state.syphonSink : nil
-                return (state.config, sink, mSink, state.recorder)
+                let pulse: Float = state.config.audioReactiveEnabled ? (state.audioBeatEngine?.currentPulse ?? 0.0) : 0.0
+                return (state.config, sink, mSink, state.recorder, pulse)
             }
 
             do {
@@ -352,7 +591,8 @@ public final class StudioViewModel: ObservableObject {
                     config: snapshot.0,
                     presentationTime: presentationTime,
                     sink: snapshot.1,
-                    metalSink: snapshot.2
+                    metalSink: snapshot.2,
+                    audioPulse: snapshot.4
                 ) { [weak self] result in
                     guard let self else { return }
                     defer {
@@ -391,8 +631,10 @@ public final class StudioViewModel: ObservableObject {
 
                         if shouldPublishTelemetry {
                             let tel = output.telemetry
+                            let pulse = snapshot.4
                             Task { @MainActor [weak self] in
                                 self?.telemetry = tel
+                                self?.audioBeatPulse = pulse
                             }
                         }
 
