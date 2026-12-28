@@ -18,7 +18,8 @@ private let kSinkStreamUUID = UUID(uuidString: "A7B42D10-3600-4E1A-9C51-0F360011
 private let kStandbyIdleThresholdNs: UInt64 = 1_500_000_000 // 1.5s
 private let kStandbyIntervalMs: Int = 500 // 2 fps
 private let kDefaultSinkBufferQueueSize: Int = 3
-private let kEmptyQueuePollDelayMs: Int = 8
+private let kEmptyQueuePollDelayMs: Int = 4
+private let kPostFramePollDelayMs: Int = 2
 private let kErrorRetryDelayMs: Int = 20
 
 private func currentHostTimeNs() -> UInt64 {
@@ -49,37 +50,50 @@ private func makeBGRAFormatDescription(width: Int32, height: Int32) -> CMVideoFo
 struct StreamFormatSpec {
     let width: Int32
     let height: Int32
-    let fps: Int32
+    let minFrameDuration: CMTime
+    let maxFrameDuration: CMTime
     let format: CMIOExtensionStreamFormat
     let formatDescription: CMVideoFormatDescription
 
-    var frameDuration: CMTime {
-        CMTime(value: 1, timescale: fps)
+    func clampedFrameDuration(_ requested: CMTime) -> CMTime {
+        guard requested.isValid, requested.isNumeric, CMTimeGetSeconds(requested) > 0 else {
+            return minFrameDuration
+        }
+        if CMTimeCompare(requested, minFrameDuration) < 0 {
+            return minFrameDuration
+        }
+        if CMTimeCompare(requested, maxFrameDuration) > 0 {
+            return maxFrameDuration
+        }
+        return requested
     }
 }
 
 private func buildSupportedFormats() -> [StreamFormatSpec] {
-    let definitions: [(Int32, Int32, Int32)] = [
-        (1920, 1080, 30),
-        (1920, 1080, 60),
-        (3840, 2160, 30),
+    let definitions: [(Int32, Int32, Int32, Int32)] = [
+        // (width, height, minFPS, maxFPS)
+        (1920, 1080, 30, 60),
+        (3840, 2160, 30, 60),
     ]
     var specs: [StreamFormatSpec] = []
-    for (width, height, fps) in definitions {
+    for (width, height, minFPS, maxFPS) in definitions {
         guard let desc = makeBGRAFormatDescription(width: width, height: height) else {
             continue
         }
-        let duration = CMTime(value: 1, timescale: fps)
+        let minDuration = CMTime(value: 1, timescale: maxFPS) // shortest duration = max FPS (60)
+        let maxDuration = CMTime(value: 1, timescale: minFPS) // longest duration = min FPS (30)
+        // validFrameDurations: nil advertises the full continuous 30–60 fps range to AVCaptureDevice / Zoom / OBS.
         let streamFormat = CMIOExtensionStreamFormat(
             formatDescription: desc,
-            maxFrameDuration: duration,
-            minFrameDuration: duration,
-            validFrameDurations: [duration]
+            maxFrameDuration: maxDuration,
+            minFrameDuration: minDuration,
+            validFrameDurations: nil
         )
         specs.append(StreamFormatSpec(
             width: width,
             height: height,
-            fps: fps,
+            minFrameDuration: minDuration,
+            maxFrameDuration: maxDuration,
             format: streamFormat,
             formatDescription: desc
         ))
@@ -350,7 +364,7 @@ final class Open360CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                 if hasMoreSampleBuffers {
                     self.consumeNextSinkSampleBuffer(from: client)
                 } else {
-                    let delay = sampleBuffer == nil ? kEmptyQueuePollDelayMs : 4
+                    let delay = sampleBuffer == nil ? kEmptyQueuePollDelayMs : kPostFramePollDelayMs
                     self.queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
                         self?.consumeNextSinkSampleBuffer(from: client)
                     }
@@ -368,6 +382,8 @@ final class Open360SourceStreamSource: NSObject, CMIOExtensionStreamSource {
     private var streamingClientCount = 0
 
     var activeFormatIndex: Int = 0
+    var activeFrameDuration: CMTime
+    var activeMaxFrameDuration: CMTime
     var onStreamingStateChanged: ((Bool) -> Void)?
 
     var isStreaming: Bool {
@@ -376,6 +392,8 @@ final class Open360SourceStreamSource: NSObject, CMIOExtensionStreamSource {
 
     init(formatSpecs: [StreamFormatSpec]) {
         self.formatSpecs = formatSpecs
+        self.activeFrameDuration = formatSpecs.first?.minFrameDuration ?? CMTime(value: 1, timescale: 60)
+        self.activeMaxFrameDuration = formatSpecs.first?.maxFrameDuration ?? CMTime(value: 1, timescale: 30)
         super.init()
         self.stream = CMIOExtensionStream(
             localizedName: kSourceStreamName,
@@ -394,6 +412,7 @@ final class Open360SourceStreamSource: NSObject, CMIOExtensionStreamSource {
         [
             .streamActiveFormatIndex,
             .streamFrameDuration,
+            .streamMaxFrameDuration,
         ]
     }
 
@@ -402,8 +421,11 @@ final class Open360SourceStreamSource: NSObject, CMIOExtensionStreamSource {
         if properties.contains(.streamActiveFormatIndex) {
             streamProperties.activeFormatIndex = activeFormatIndex
         }
-        if properties.contains(.streamFrameDuration), formatSpecs.indices.contains(activeFormatIndex) {
-            streamProperties.frameDuration = formatSpecs[activeFormatIndex].frameDuration
+        if properties.contains(.streamFrameDuration) {
+            streamProperties.frameDuration = activeFrameDuration
+        }
+        if properties.contains(.streamMaxFrameDuration) {
+            streamProperties.maxFrameDuration = activeMaxFrameDuration
         }
         return streamProperties
     }
@@ -418,6 +440,15 @@ final class Open360SourceStreamSource: NSObject, CMIOExtensionStreamSource {
                 )
             }
             activeFormatIndex = newIndex
+            let spec = formatSpecs[newIndex]
+            activeFrameDuration = spec.clampedFrameDuration(activeFrameDuration)
+            activeMaxFrameDuration = spec.clampedFrameDuration(activeMaxFrameDuration)
+        }
+        if let requestedDuration = streamProperties.frameDuration, formatSpecs.indices.contains(activeFormatIndex) {
+            activeFrameDuration = formatSpecs[activeFormatIndex].clampedFrameDuration(requestedDuration)
+        }
+        if let requestedMaxDuration = streamProperties.maxFrameDuration, formatSpecs.indices.contains(activeFormatIndex) {
+            activeMaxFrameDuration = formatSpecs[activeFormatIndex].clampedFrameDuration(requestedMaxDuration)
         }
     }
 
@@ -452,6 +483,8 @@ final class Open360SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     private var sinkEndOfData: Int = 0
 
     var activeFormatIndex: Int = 0
+    var activeFrameDuration: CMTime
+    var activeMaxFrameDuration: CMTime
     var onStartRequested: (() -> Void)?
     var onStopRequested: (() -> Void)?
 
@@ -461,6 +494,8 @@ final class Open360SinkStreamSource: NSObject, CMIOExtensionStreamSource {
 
     init(formatSpecs: [StreamFormatSpec]) {
         self.formatSpecs = formatSpecs
+        self.activeFrameDuration = formatSpecs.first?.minFrameDuration ?? CMTime(value: 1, timescale: 60)
+        self.activeMaxFrameDuration = formatSpecs.first?.maxFrameDuration ?? CMTime(value: 1, timescale: 30)
         super.init()
         self.stream = CMIOExtensionStream(
             localizedName: kSinkStreamName,
@@ -483,6 +518,7 @@ final class Open360SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         [
             .streamActiveFormatIndex,
             .streamFrameDuration,
+            .streamMaxFrameDuration,
             .streamSinkBufferQueueSize,
             .streamSinkBuffersRequiredForStartup,
             .streamSinkBufferUnderrunCount,
@@ -495,8 +531,11 @@ final class Open360SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         if properties.contains(.streamActiveFormatIndex) {
             streamProperties.activeFormatIndex = activeFormatIndex
         }
-        if properties.contains(.streamFrameDuration), formatSpecs.indices.contains(activeFormatIndex) {
-            streamProperties.frameDuration = formatSpecs[activeFormatIndex].frameDuration
+        if properties.contains(.streamFrameDuration) {
+            streamProperties.frameDuration = activeFrameDuration
+        }
+        if properties.contains(.streamMaxFrameDuration) {
+            streamProperties.maxFrameDuration = activeMaxFrameDuration
         }
         if properties.contains(.streamSinkBufferQueueSize) {
             streamProperties.sinkBufferQueueSize = sinkBufferQueueSize
@@ -523,6 +562,15 @@ final class Open360SinkStreamSource: NSObject, CMIOExtensionStreamSource {
                 )
             }
             activeFormatIndex = newIndex
+            let spec = formatSpecs[newIndex]
+            activeFrameDuration = spec.clampedFrameDuration(activeFrameDuration)
+            activeMaxFrameDuration = spec.clampedFrameDuration(activeMaxFrameDuration)
+        }
+        if let requestedDuration = streamProperties.frameDuration, formatSpecs.indices.contains(activeFormatIndex) {
+            activeFrameDuration = formatSpecs[activeFormatIndex].clampedFrameDuration(requestedDuration)
+        }
+        if let requestedMaxDuration = streamProperties.maxFrameDuration, formatSpecs.indices.contains(activeFormatIndex) {
+            activeMaxFrameDuration = formatSpecs[activeFormatIndex].clampedFrameDuration(requestedMaxDuration)
         }
         if let queueSize = streamProperties.sinkBufferQueueSize {
             sinkBufferQueueSize = max(1, min(10, queueSize))

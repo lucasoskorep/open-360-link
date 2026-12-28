@@ -52,6 +52,8 @@ struct Open360LinkStudioApp: App {
             || env["OPEN_360_LINK_OPEN_STUDIO"] == "1"
             || args.contains("--install-vcam")
         self.shouldAutoInstallVcam = args.contains("--install-vcam")
+            || args.contains("--install-vcam-background")
+            || env["OPEN_360_LINK_INSTALL_VCAM_BG"] == "1"
 
         let bridge = StudioHostBridge.shared
         let sink = VirtualCameraSinkClient()

@@ -54,7 +54,7 @@ targets:
         ARCHS: arm64
         ONLY_ACTIVE_ARCH: "YES"
         ENABLE_HARDENED_RUNTIME: "YES"
-        CURRENT_PROJECT_VERSION: "3"
+        CURRENT_PROJECT_VERSION: "5"
         MARKETING_VERSION: "0.2.0"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
     postBuildScripts:
@@ -128,7 +128,7 @@ targets:
         ONLY_ACTIVE_ARCH: "YES"
         ENABLE_HARDENED_RUNTIME: "YES"
         SKIP_INSTALL: "YES"
-        CURRENT_PROJECT_VERSION: "3"
+        CURRENT_PROJECT_VERSION: "5"
         MARKETING_VERSION: "0.2.0"
 
 schemes:
