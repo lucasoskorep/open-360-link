@@ -1,11 +1,46 @@
 import AppKit
 import SwiftUI
 
+private extension Notification.Name {
+    static let openStudioWindow = Notification.Name("Open360LinkStudio.openStudioWindow")
+}
+
+private final class StudioAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NotificationCenter.default.post(name: .openStudioWindow, object: nil)
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard url.scheme?.lowercased() == "open360link" else { continue }
+            let host = (url.host ?? "").lowercased()
+            if host == "studio" || host == "open" || host.isEmpty {
+                NotificationCenter.default.post(name: .openStudioWindow, object: nil)
+            } else if host == "install-vcam" {
+                NotificationCenter.default.post(name: .openStudioWindow, object: nil)
+                StudioHostBridge.shared.onInstallVirtualCamera?()
+            }
+        }
+    }
+}
+
 private struct StudioLaunchCoordinatorView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var didHandleLaunch = false
     let autoOpenStudio: Bool
     let autoInstallVcam: Bool
+
+    private func showStudioWindow() {
+        NSApp.setActivationPolicy(.regular)
+        openWindow(id: "studio")
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.title == "Open 360 Link Studio" {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
 
     var body: some View {
         Color.clear
@@ -14,22 +49,22 @@ private struct StudioLaunchCoordinatorView: View {
                 guard !didHandleLaunch else { return }
                 didHandleLaunch = true
                 if autoOpenStudio {
-                    openWindow(id: "studio")
-                    NSApp.activate(ignoringOtherApps: true)
+                    showStudioWindow()
                 }
                 if autoInstallVcam {
                     StudioHostBridge.shared.onInstallVirtualCamera?()
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .openStudioWindow)) { _ in
+                showStudioWindow()
+            }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "open360link" else { return }
                 let host = (url.host ?? "").lowercased()
                 if host == "studio" || host == "open" || host.isEmpty {
-                    openWindow(id: "studio")
-                    NSApp.activate(ignoringOtherApps: true)
+                    showStudioWindow()
                 } else if host == "install-vcam" {
-                    openWindow(id: "studio")
-                    NSApp.activate(ignoringOtherApps: true)
+                    showStudioWindow()
                     StudioHostBridge.shared.onInstallVirtualCamera?()
                 }
             }
@@ -38,6 +73,7 @@ private struct StudioLaunchCoordinatorView: View {
 
 @main
 struct Open360LinkStudioApp: App {
+    @NSApplicationDelegateAdaptor(StudioAppDelegate.self) private var appDelegate
     @StateObject private var cameraVM = CameraViewModel()
     @StateObject private var studioVM = StudioViewModel()
     private let sinkClient: VirtualCameraSinkClient
@@ -48,7 +84,12 @@ struct Open360LinkStudioApp: App {
     init() {
         let args = ProcessInfo.processInfo.arguments
         let env = ProcessInfo.processInfo.environment
-        self.shouldAutoOpenStudio = args.contains("--open-studio")
+        let isBackgroundLaunch = args.contains("--background")
+            || args.contains("--install-vcam-background")
+            || env["OPEN_360_LINK_BACKGROUND"] == "1"
+            || env["OPEN_360_LINK_INSTALL_VCAM_BG"] == "1"
+        self.shouldAutoOpenStudio = !isBackgroundLaunch
+            || args.contains("--open-studio")
             || env["OPEN_360_LINK_OPEN_STUDIO"] == "1"
             || args.contains("--install-vcam")
         self.shouldAutoInstallVcam = args.contains("--install-vcam")
@@ -113,6 +154,12 @@ struct Open360LinkStudioApp: App {
         Window("Open 360 Link Studio", id: "studio") {
             StudioWindowView(cameraVM: cameraVM, studioVM: studioVM)
                 .frame(minWidth: 1060, minHeight: 680)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                }
+                .onDisappear {
+                    NSApp.setActivationPolicy(.accessory)
+                }
         }
         .defaultSize(width: 1280, height: 780)
         .windowStyle(.titleBar)
