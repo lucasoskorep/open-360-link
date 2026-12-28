@@ -92,6 +92,24 @@ struct TensorPackParams {
     uint height;
 };
 
+struct TrailUpdateParams {
+    float decay;
+    uint reset;
+};
+
+struct CreativeFXParams {
+    int mode;          // 0=off, 1=neonFringeTrail, 2=silhouetteEcho, 3=rgbMotionSplit
+    int palette;       // 0=cyberpunk, 1=cyanPink, 2=goldFire, 3=thermal, 4=matrix, 5=vaporwave
+    int backdropMode;  // 0=darkVoid, 1=keepBackground, 2=transparentAlpha
+    float outlineWidthPx;
+    float glowStrength;
+};
+
+struct TransparentOutputParams {
+    uint preserveAlphaFromMask; // 1 = multiply/attach maskTex alpha when FX is off
+    uint premultiply;           // 1 = premultiply RGB by alpha for Syphon/OBS compositing
+};
+
 inline float bt709Luma(float3 rgb) {
     return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
 }
@@ -922,4 +940,230 @@ kernel void hybridMaskFusion(
     fused = max(fused, interior * visCenter);
 
     outAlpha.write(float4(clamp(fused, 0.0f, 1.0f), 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ---------------------------------------------------------------------------
+// 14. Creative Streaming FX (Neon Fringe Trail, Silhouette Echo, RGB Split)
+// ---------------------------------------------------------------------------
+
+inline float3 creativeFXPaletteColor(int palette, float u) {
+    float t = clamp(u, 0.0f, 1.0f);
+    if (palette == 1) {
+        // Electric Cyan / Hot Pink
+        return (t < 0.5f)
+            ? mix(float3(0.02f, 0.96f, 1.0f), float3(0.38f, 0.45f, 1.0f), t * 2.0f)
+            : mix(float3(0.38f, 0.45f, 1.0f), float3(1.0f, 0.12f, 0.72f), (t - 0.5f) * 2.0f);
+    } else if (palette == 2) {
+        // Gold / Fire
+        return (t < 0.5f)
+            ? mix(float3(1.0f, 0.22f, 0.04f), float3(1.0f, 0.70f, 0.08f), t * 2.0f)
+            : mix(float3(1.0f, 0.70f, 0.08f), float3(1.0f, 0.98f, 0.72f), (t - 0.5f) * 2.0f);
+    } else if (palette == 3) {
+        // Thermal Predator (deep indigo -> crimson -> orange -> white-yellow)
+        if (t < 0.33f) {
+            return mix(float3(0.16f, 0.06f, 0.72f), float3(0.88f, 0.12f, 0.38f), t / 0.33f);
+        } else if (t < 0.66f) {
+            return mix(float3(0.88f, 0.12f, 0.38f), float3(1.0f, 0.64f, 0.04f), (t - 0.33f) / 0.33f);
+        } else {
+            return mix(float3(1.0f, 0.64f, 0.04f), float3(1.0f, 0.98f, 0.80f), (t - 0.66f) / 0.34f);
+        }
+    } else if (palette == 4) {
+        // Matrix Emerald
+        return (t < 0.5f)
+            ? mix(float3(0.0f, 0.48f, 0.22f), float3(0.0f, 0.94f, 0.48f), t * 2.0f)
+            : mix(float3(0.0f, 0.94f, 0.48f), float3(0.74f, 1.0f, 0.82f), (t - 0.5f) * 2.0f);
+    } else if (palette == 5) {
+        // Vaporwave (teal -> violet -> pink)
+        return (t < 0.5f)
+            ? mix(float3(0.05f, 0.88f, 0.82f), float3(0.62f, 0.22f, 1.0f), t * 2.0f)
+            : mix(float3(0.62f, 0.22f, 1.0f), float3(1.0f, 0.38f, 0.78f), (t - 0.5f) * 2.0f);
+    }
+    // 0: Cyberpunk Spectrum (cyan -> electric yellow -> hot magenta)
+    return (t < 0.5f)
+        ? mix(float3(0.0f, 0.95f, 1.0f), float3(1.0f, 0.92f, 0.12f), t * 2.0f)
+        : mix(float3(1.0f, 0.92f, 0.12f), float3(1.0f, 0.12f, 0.68f), (t - 0.5f) * 2.0f);
+}
+
+// Decaying exponential alpha trail accumulator for liquid motion trails.
+kernel void updateAlphaTrail(
+    texture2d<float, access::read> alphaCur [[texture(0)]],
+    texture2d<float, access::read> trailPrev [[texture(1)]],
+    texture2d<float, access::write> trailOut [[texture(2)]],
+    constant TrailUpdateParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = trailOut.get_width();
+    uint h = trailOut.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float aCur = clamp(alphaCur.read(gid).r, 0.0f, 1.0f);
+    if (params.reset != 0u) {
+        trailOut.write(float4(aCur, 0.0f, 0.0f, 1.0f), gid);
+        return;
+    }
+    float decayed = clamp(trailPrev.read(gid).r, 0.0f, 1.0f) * clamp(params.decay, 0.0f, 0.97f);
+    float combined = max(aCur, decayed);
+    trailOut.write(float4(combined, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// Creative Streaming FX compositor outputting RGBA (real alpha preserved in .a for OBS Syphon).
+kernel void creativeFXComposite(
+    texture2d<float, access::read> baseTex [[texture(0)]],
+    texture2d<float, access::read> fgTex [[texture(1)]],
+    texture2d<float, access::sample> alphaCurTex [[texture(2)]],
+    texture2d<float, access::sample> trailTex [[texture(3)]],
+    texture2d<float, access::sample> lag1Tex [[texture(4)]],
+    texture2d<float, access::sample> lag2Tex [[texture(5)]],
+    texture2d<float, access::write> outTex [[texture(6)]],
+    constant CreativeFXParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float2 res = float2(w, h);
+    float2 uv = (float2(gid) + 0.5f) / res;
+    float3 baseRGB = baseTex.read(gid).rgb;
+    float3 fgRGB = fgTex.read(gid).rgb;
+    float aCur = clamp(alphaCurTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    float aTrail = clamp(trailTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+
+    float radPx = clamp(params.outlineWidthPx, 1.0f, 14.0f);
+    float2 radUV = radPx / res;
+    float2 haloUV = (radPx * 2.4f) / res;
+
+    // 8-direction morphological edge & soft outer bloom glow
+    float maxA = aCur;
+    float minA = aCur;
+    float glowAccum = 0.0f;
+    constexpr int kDirs = 8;
+    for (int i = 0; i < kDirs; ++i) {
+        float ang = (float(i) / float(kDirs)) * (2.0f * M_PI_F);
+        float cosA;
+        float sinA = sincos(ang, cosA);
+        float2 dir = float2(cosA, sinA);
+
+        float sEdge = clamp(alphaCurTex.sample(linearClampSampler, uv + dir * radUV).r, 0.0f, 1.0f);
+        maxA = max(maxA, sEdge);
+        minA = min(minA, sEdge);
+
+        float sGlow1 = clamp(trailTex.sample(linearClampSampler, uv + dir * radUV).r, 0.0f, 1.0f);
+        float sGlow2 = clamp(trailTex.sample(linearClampSampler, uv + dir * haloUV).r, 0.0f, 1.0f);
+        glowAccum += (sGlow1 * 0.65f + sGlow2 * 0.35f);
+    }
+    glowAccum /= float(kDirs);
+
+    float edgeRing = clamp(maxA - minA, 0.0f, 1.0f);
+    float motionTrail = clamp(aTrail - aCur, 0.0f, 1.0f);
+    float outerHalo = clamp(glowAccum - aCur * 0.85f, 0.0f, 1.0f);
+    float glow = clamp(params.glowStrength, 0.0f, 1.0f);
+
+    float3 outRGB = baseRGB;
+    float outAlpha = 1.0f;
+
+    if (params.mode == 1) {
+        // 1: Neon Fringe Trail (cyberpunk liquid edge + motion trail glow)
+        float3 darkCanvas = float3(0.02f, 0.022f, 0.03f);
+        float3 bgRGB = (params.backdropMode == 1) ? baseRGB : darkCanvas;
+        float3 subjRGB = (params.backdropMode == 1) ? baseRGB : mix(bgRGB, fgRGB, aCur);
+
+        // Map trail age + fringe transition across palette
+        float uTrail = clamp(aTrail * 0.85f + edgeRing * 0.35f, 0.0f, 1.0f);
+        float3 neonEdgeColor = creativeFXPaletteColor(params.palette, 0.85f - edgeRing * 0.35f);
+        float3 neonTrailColor = creativeFXPaletteColor(params.palette, uTrail);
+
+        float edgeIntensity = smoothstep(0.06f, 0.72f, edgeRing);
+        float trailIntensity = smoothstep(0.03f, 0.85f, motionTrail);
+        float bloomIntensity = smoothstep(0.02f, 0.75f, outerHalo) * glow * 0.85f;
+
+        float3 fxLight = neonEdgeColor * (edgeIntensity * (0.95f + 0.55f * glow))
+            + neonTrailColor * (trailIntensity * (0.90f + 0.45f * glow))
+            + neonTrailColor * bloomIntensity;
+
+        // Keep face/body crisp while letting edge + trail glow brightly
+        float fxMask = clamp(max(edgeIntensity, max(trailIntensity, bloomIntensity * 0.85f)), 0.0f, 1.0f);
+        outRGB = clamp(mix(subjRGB, fxLight, clamp(fxMask * 0.72f, 0.0f, 0.85f)) + fxLight * (0.35f + 0.35f * glow), 0.0f, 1.0f);
+
+        if (params.backdropMode == 2) {
+            // Transparent alpha for OBS Syphon overlay
+            outAlpha = clamp(max(aCur, fxMask), 0.0f, 1.0f);
+            outRGB = (outAlpha > 1e-4f) ? clamp(mix(fxLight, fgRGB, aCur * (1.0f - edgeIntensity * 0.65f)) + fxLight * (0.30f * glow), 0.0f, 1.0f) : float3(0.0f);
+        }
+    } else if (params.mode == 2) {
+        // 2: Silhouette Echo / Noir (monochrome or tinted high-contrast silhouette + echo trails)
+        float3 accent = (params.palette == 0) ? float3(1.0f, 1.0f, 1.0f) : creativeFXPaletteColor(params.palette, 0.72f);
+        float3 trailTint = (params.palette == 0) ? float3(0.75f, 0.78f, 0.85f) : creativeFXPaletteColor(params.palette, 0.32f);
+        float echoVal = clamp(aCur + motionTrail * (0.85f + 0.25f * glow) + outerHalo * (0.40f * glow), 0.0f, 1.0f);
+        float3 silColor = mix(trailTint, accent, smoothstep(0.25f, 0.90f, aCur));
+
+        if (params.backdropMode == 1) {
+            outRGB = clamp(mix(baseRGB * 0.35f, silColor, echoVal), 0.0f, 1.0f);
+            outAlpha = 1.0f;
+        } else if (params.backdropMode == 2) {
+            outRGB = silColor;
+            outAlpha = echoVal;
+        } else {
+            outRGB = clamp(silColor * echoVal, 0.0f, 1.0f);
+            outAlpha = 1.0f;
+        }
+    } else if (params.mode == 3) {
+        // 3: RGB Chromatic Motion Split (3-frame delayed R/G/B silhouette trails)
+        float aLag1 = clamp(lag1Tex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+        float aLag2 = clamp(lag2Tex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+
+        float rTrail = clamp(aCur - aLag1 * 0.65f, 0.0f, 1.0f);
+        float gTrail = clamp(aLag1 - aCur * 0.45f, 0.0f, 1.0f);
+        float bTrail = clamp(aLag2 - aLag1 * 0.45f, 0.0f, 1.0f);
+
+        float3 splitColor = float3(
+            clamp(rTrail * 1.4f + edgeRing * 0.55f, 0.0f, 1.0f),
+            clamp(gTrail * 1.4f + edgeRing * 0.25f, 0.0f, 1.0f),
+            clamp(bTrail * 1.5f + edgeRing * 0.75f, 0.0f, 1.0f)
+        );
+        // Optional palette tint shift while preserving distinct 3-channel RGB separation
+        if (params.palette != 0) {
+            float3 palA = creativeFXPaletteColor(params.palette, 0.15f);
+            float3 palB = creativeFXPaletteColor(params.palette, 0.55f);
+            float3 palC = creativeFXPaletteColor(params.palette, 0.92f);
+            splitColor = clamp(palA * (rTrail * 1.35f) + palB * (gTrail * 1.35f) + palC * (bTrail * 1.45f) + palC * (edgeRing * 0.45f), 0.0f, 1.0f);
+        }
+
+        float splitMask = clamp(max(max(rTrail, gTrail), max(bTrail, edgeRing * 0.7f)), 0.0f, 1.0f);
+        float3 darkCanvas = float3(0.02f, 0.022f, 0.03f);
+        float3 subjRGB = (params.backdropMode == 1) ? baseRGB : mix(darkCanvas, fgRGB, aCur);
+
+        outRGB = clamp(subjRGB + splitColor * (0.85f + 0.65f * glow), 0.0f, 1.0f);
+        if (params.backdropMode == 2) {
+            outAlpha = clamp(max(aCur, splitMask), 0.0f, 1.0f);
+            outRGB = (outAlpha > 1e-4f) ? clamp(mix(splitColor, fgRGB, aCur) + splitColor * (0.45f + 0.45f * glow), 0.0f, 1.0f) : float3(0.0f);
+        }
+    }
+
+    outTex.write(float4(clamp(outRGB, 0.0f, 1.0f), clamp(outAlpha, 0.0f, 1.0f)), gid);
+}
+
+// Convert RGBA16F -> BGRA8Unorm preserving real alpha (optionally straight or premultiplied for Syphon/OBS).
+kernel void rgbaToBGRAPreserveAlpha(
+    texture2d<float, access::read> srcTex [[texture(0)]],
+    texture2d<float, access::sample> maskTex [[texture(1)]],
+    texture2d<float, access::write> outTex [[texture(2)]],
+    constant TransparentOutputParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = outTex.get_width();
+    uint h = outTex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    float4 c = clamp(srcTex.read(gid), 0.0f, 1.0f);
+    float alpha = c.a;
+    if (params.preserveAlphaFromMask == 1u) {
+        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+        alpha = clamp(maskTex.sample(linearClampSampler, uv).r, 0.0f, 1.0f);
+    } else if (params.preserveAlphaFromMask == 2u) {
+        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+        alpha = clamp(maskTex.sample(linearClampSampler, uv).a, 0.0f, 1.0f);
+    }
+    float3 rgb = (params.premultiply != 0u) ? (c.rgb * alpha) : c.rgb;
+    outTex.write(float4(clamp(rgb, 0.0f, 1.0f), clamp(alpha, 0.0f, 1.0f)), gid);
 }

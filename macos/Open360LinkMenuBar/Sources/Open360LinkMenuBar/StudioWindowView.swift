@@ -174,11 +174,45 @@ public struct StudioWindowView: View {
 
             Spacer()
 
+            syphonPill
             virtualCameraPill
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(chromeBG)
+    }
+
+    private var syphonPill: some View {
+        Button {
+            studioVM.toggleSyphon()
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(
+                        studioVM.syphonEnabled
+                            ? Color.cyan
+                            : (studioVM.syphonAvailable ? Color.white.opacity(0.45) : Color.secondary)
+                    )
+                    .frame(width: 7, height: 7)
+                Text(studioVM.syphonEnabled ? "Syphon: Live" : "Syphon (OBS)")
+                    .font(.caption.weight(.semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                (studioVM.syphonEnabled ? Color.cyan : Color.white).opacity(studioVM.syphonEnabled ? 0.2 : 0.08),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        studioVM.syphonEnabled ? Color.cyan.opacity(0.65) : Color.white.opacity(0.14),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help("Publish zero-copy transparent Metal texture to OBS Syphon Client (no green screen)")
     }
 
     private var virtualCameraPill: some View {
@@ -387,6 +421,9 @@ public struct StudioWindowView: View {
             hudMetric("Wire", t.wireCodec)
             hudMetric("Out", t.width > 0 ? "\(t.width)×\(t.height)" : "—")
             hudMetric("VCam", hostBridge.virtualCameraEnabled ? "LIVE" : "OFF")
+            if studioVM.syphonEnabled {
+                hudMetric("Syphon", "ALPHA")
+            }
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
@@ -586,6 +623,70 @@ public struct StudioWindowView: View {
                             )
                         }
                         .disabled(!MattingEngineChoice.visionForegroundInstance.isAvailable)
+                        presetButton(
+                            title: "Hybrid R×FG 4K60",
+                            isActive: studioVM.config.captureProfile == .metalfx1080p60To4K
+                                && studioVM.config.primaryMattingEngine == .hybridRVMVisionFG
+                                && studioVM.config.creativeFXMode == .off,
+                            help: "MetalFX 1080p60 → 4K60, Hybrid RVM × Vision-FG, Depth Bokeh (0.78)"
+                        ) {
+                            applyPreset(
+                                profile: .metalfx1080p60To4K,
+                                engine: .hybridRVMVisionFG,
+                                background: .depthBokeh,
+                                blurIntensity: 0.78,
+                                label: "Hybrid R×FG 4K60"
+                            )
+                        }
+                        .disabled(!MattingEngineChoice.hybridRVMVisionFG.isAvailable)
+
+                        presetButton(
+                            title: "Neon Trail FX",
+                            isActive: studioVM.config.creativeFXMode == .neonFringeTrail,
+                            help: "Cyberpunk Neon Fringe Trail silhouette aura + motion trails (great for Twitch / Kick / OBS)"
+                        ) {
+                            applyCreativeFXPreset(
+                                mode: .neonFringeTrail,
+                                palette: .cyberpunkSpectrum,
+                                backdrop: studioVM.syphonEnabled ? .transparentAlpha : .darkVoid,
+                                trailDecay: 0.86,
+                                outlineWidth: 4.5,
+                                glow: 0.82,
+                                label: "Neon Trail FX"
+                            )
+                        }
+
+                        presetButton(
+                            title: "Noir Echo FX",
+                            isActive: studioVM.config.creativeFXMode == .silhouetteEcho,
+                            help: "High-contrast monochrome silhouette motion echo (DJ / Boiler Room / music stream look)"
+                        ) {
+                            applyCreativeFXPreset(
+                                mode: .silhouetteEcho,
+                                palette: .cyberpunkSpectrum,
+                                backdrop: studioVM.syphonEnabled ? .transparentAlpha : .darkVoid,
+                                trailDecay: 0.88,
+                                outlineWidth: 3.5,
+                                glow: 0.70,
+                                label: "Noir Echo FX"
+                            )
+                        }
+
+                        presetButton(
+                            title: "RGB Split FX",
+                            isActive: studioVM.config.creativeFXMode == .rgbMotionSplit,
+                            help: "3-frame delayed R/G/B silhouette motion trails (Spider-Verse / glitch look)"
+                        ) {
+                            applyCreativeFXPreset(
+                                mode: .rgbMotionSplit,
+                                palette: .cyberpunkSpectrum,
+                                backdrop: studioVM.syphonEnabled ? .transparentAlpha : .darkVoid,
+                                trailDecay: 0.80,
+                                outlineWidth: 4.0,
+                                glow: 0.85,
+                                label: "RGB Split FX"
+                            )
+                        }
                     }
 
                     Divider().background(Color.white.opacity(0.08))
@@ -636,6 +737,51 @@ public struct StudioWindowView: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                sidebarSection("Creative FX (Twitch / Kick / OBS)") {
+                    Picker("Effect", selection: $studioVM.config.creativeFXMode) {
+                        ForEach(CreativeFXMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .controlSize(.small)
+
+                    if studioVM.config.creativeFXMode != .off {
+                        Picker("Palette", selection: $studioVM.config.creativeFXPalette) {
+                            ForEach(CreativeFXPalette.allCases) { pal in
+                                Text(pal.displayName).tag(pal)
+                            }
+                        }
+                        .controlSize(.small)
+
+                        Picker("FX Canvas", selection: $studioVM.config.creativeFXBackdropMode) {
+                            ForEach(CreativeFXBackdropMode.allCases) { bg in
+                                Text(bg.displayName).tag(bg)
+                            }
+                        }
+                        .controlSize(.small)
+
+                        studioSlider("Trail Echo", value: $studioVM.config.creativeFXTrailDecay, in: 0.0...0.95, format: "%.0f%%", scale: 100)
+                        studioSlider("Outline Width", value: $studioVM.config.creativeFXOutlineWidth, in: 1.0...12.0, format: "%.1fpx")
+                        studioSlider("Glow Bloom", value: $studioVM.config.creativeFXGlowStrength, in: 0.0...1.0, format: "%.0f%%", scale: 100)
+                    }
+
+                    Toggle("OBS Syphon Alpha Output", isOn: Binding(
+                        get: { studioVM.syphonEnabled },
+                        set: { studioVM.setSyphonEnabled($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    if studioVM.syphonEnabled {
+                        Toggle("Transparent Subject Cutout", isOn: $studioVM.syphonTransparentCutout)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        Text("In OBS: add Syphon Client → select \"Open 360 Link Studio (Alpha)\" → enable Allow Transparency.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -970,10 +1116,30 @@ public struct StudioWindowView: View {
         studioVM.config.guidedFilterEnabled = true
         studioVM.config.temporalEMAEnabled = true
         studioVM.config.spillRemovalEnabled = true
+        studioVM.config.creativeFXMode = .off
         if profileChanged {
             studioVM.restartCaptureIfRunning()
         }
         studioVM.showStatus("Applied preset: \(label)")
+    }
+
+    private func applyCreativeFXPreset(
+        mode: CreativeFXMode,
+        palette: CreativeFXPalette,
+        backdrop: CreativeFXBackdropMode,
+        trailDecay: Float,
+        outlineWidth: Float,
+        glow: Float,
+        label: String
+    ) {
+        studioVM.config.comparisonMode = .processed
+        studioVM.config.creativeFXMode = mode
+        studioVM.config.creativeFXPalette = palette
+        studioVM.config.creativeFXBackdropMode = backdrop
+        studioVM.config.creativeFXTrailDecay = trailDecay
+        studioVM.config.creativeFXOutlineWidth = outlineWidth
+        studioVM.config.creativeFXGlowStrength = glow
+        studioVM.showStatus("Applied FX: \(label)")
     }
 
     private func sidebarSection<Content: View>(

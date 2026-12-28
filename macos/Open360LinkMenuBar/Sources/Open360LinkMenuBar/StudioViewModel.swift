@@ -22,6 +22,8 @@ private final class StudioRuntimeState: @unchecked Sendable {
     var config: VideoPipelineConfig = .default
     var sink: (any VideoFrameSink)?
     var sinkEnabled: Bool = false
+    var syphonSink: SyphonMetalPublisher?
+    var syphonEnabled: Bool = false
     var recorder: VideoToolboxRecorder?
     var recordingStartPTS: CMTime?
     var inFlightFrames: Int = 0
@@ -64,8 +66,16 @@ public final class StudioViewModel: ObservableObject {
     @Published public var selectedSourceID: String = StudioViewModel.syntheticSourceID
     @Published public var lastSnapshotURL: URL?
     @Published public var lastABPackURL: URL?
+    @Published public var syphonAvailable: Bool = SyphonMetalPublisher.isFrameworkAvailable
+    @Published public var syphonEnabled: Bool = false
+    @Published public var syphonTransparentCutout: Bool = true {
+        didSet {
+            syphonPublisher.wantsTransparentAlpha = syphonTransparentCutout
+        }
+    }
 
     public let frameBuffer = PreviewFrameBuffer()
+    private let syphonPublisher = SyphonMetalPublisher()
 
     private let captureEngine = CaptureSessionEngine()
     private let presetStore = StudioPresetStore()
@@ -96,6 +106,8 @@ public final class StudioViewModel: ObservableObject {
         runtime.withLock {
             $0.sink = bridge.videoFrameSink
             $0.sinkEnabled = bridge.virtualCameraEnabled
+            $0.syphonSink = syphonPublisher
+            $0.syphonEnabled = false
         }
         bridge.$virtualCameraEnabled
             .receive(on: RunLoop.main)
@@ -225,6 +237,33 @@ public final class StudioViewModel: ObservableObject {
         }
     }
 
+    public func toggleSyphon() {
+        setSyphonEnabled(!syphonEnabled)
+    }
+
+    public func setSyphonEnabled(_ enabled: Bool) {
+        if enabled {
+            syphonPublisher.wantsTransparentAlpha = syphonTransparentCutout
+            let dev = pipeline?.device ?? MTLCreateSystemDefaultDevice()
+            let ok = syphonPublisher.setEnabled(true, device: dev)
+            syphonAvailable = SyphonMetalPublisher.isFrameworkAvailable
+            if ok {
+                syphonEnabled = true
+                runtime.withLock { $0.syphonEnabled = true }
+                showStatus("Syphon live: \"\(SyphonMetalPublisher.defaultServerName)\" (select in OBS Syphon Client)")
+            } else {
+                syphonEnabled = false
+                runtime.withLock { $0.syphonEnabled = false }
+                errorMessage = "Syphon unavailable: \(syphonPublisher.lastError ?? "Syphon.framework not found")"
+            }
+        } else {
+            syphonPublisher.setEnabled(false)
+            syphonEnabled = false
+            runtime.withLock { $0.syphonEnabled = false }
+            showStatus("Syphon output stopped")
+        }
+    }
+
     public func stopCapture() {
         syntheticTimer?.cancel()
         syntheticTimer = nil
@@ -301,9 +340,10 @@ public final class StudioViewModel: ObservableObject {
         processingQueue.async { [weak self] in
             guard let self else { return }
 
-            let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, VideoToolboxRecorder?) in
+            let snapshot = self.runtime.withLock { state -> (VideoPipelineConfig, (any VideoFrameSink)?, (any MetalTextureSink)?, VideoToolboxRecorder?) in
                 let sink = state.sinkEnabled ? state.sink : nil
-                return (state.config, sink, state.recorder)
+                let mSink: (any MetalTextureSink)? = state.syphonEnabled ? state.syphonSink : nil
+                return (state.config, sink, mSink, state.recorder)
             }
 
             do {
@@ -311,7 +351,8 @@ public final class StudioViewModel: ObservableObject {
                     boxedBuffer.value,
                     config: snapshot.0,
                     presentationTime: presentationTime,
-                    sink: snapshot.1
+                    sink: snapshot.1,
+                    metalSink: snapshot.2
                 ) { [weak self] result in
                     guard let self else { return }
                     defer {
@@ -337,7 +378,7 @@ public final class StudioViewModel: ObservableObject {
                             return false
                         }
 
-                        if let recorder = snapshot.2, let outPB = output.pixelBuffer {
+                        if let recorder = snapshot.3, let outPB = output.pixelBuffer {
                             let recPTS: CMTime = self.runtime.withLock { state in
                                 if let start = state.recordingStartPTS {
                                     return CMTimeSubtract(presentationTime, start)

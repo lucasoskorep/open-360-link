@@ -64,7 +64,19 @@ render_svg_png() {
 }
 
 BASE_PNG="$ICON_TMP/base_1024.png"
-if render_svg_png "$REPO_ROOT/assets/open-360-link.svg" "$BASE_PNG" && command -v iconutil >/dev/null 2>&1; then
+CUSTOM_ICON_PNG="$REPO_ROOT/assets/AppIcon-1024.png"
+if [[ -f "$CUSTOM_ICON_PNG" ]] && command -v iconutil >/dev/null 2>&1; then
+  cp "$CUSTOM_ICON_PNG" "$BASE_PNG"
+  sips -z 1024 1024 "$BASE_PNG" >/dev/null
+  ICONSET="$ICON_TMP/AppIcon.iconset"
+  mkdir -p "$ICONSET"
+  for sz in 16 32 64 128 256 512; do
+    sips -z "$sz" "$sz" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET" -o "$ICON_ICNS"
+elif render_svg_png "$REPO_ROOT/assets/open-360-link.svg" "$BASE_PNG" && command -v iconutil >/dev/null 2>&1; then
   ICONSET="$ICON_TMP/AppIcon.iconset"
   mkdir -p "$ICONSET"
   for sz in 16 32 64 128 256 512; do

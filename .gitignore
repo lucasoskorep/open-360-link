@@ -4,6 +4,7 @@
 /macos/Open360LinkMenuBar/Models/
 /macos/Open360LinkStudio/Open360LinkStudio.xcodeproj/
 /macos/Open360LinkStudio/build/
+/macos/Open360LinkStudio/Vendor/
 *.mlpackage/
 *.mlmodelc/
 .notebooklm.json

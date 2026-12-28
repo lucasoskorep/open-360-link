@@ -96,6 +96,18 @@ targets:
             cp "$ICON_ICNS" "$APP_CONTENTS/Resources/AppIcon.icns"
           fi
 
+          SYPHON_FW="$SRCROOT/Vendor/Syphon.framework"
+          if [[ -d "$SYPHON_FW" ]]; then
+            mkdir -p "$APP_CONTENTS/Frameworks"
+            rm -rf "$APP_CONTENTS/Frameworks/Syphon.framework"
+            ditto "$SYPHON_FW" "$APP_CONTENTS/Frameworks/Syphon.framework"
+            if [[ "${CODE_SIGNING_ALLOWED:-NO}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" && "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]]; then
+              /usr/bin/codesign --force --deep --options runtime --timestamp=none \
+                --sign "${EXPANDED_CODE_SIGN_IDENTITY}" \
+                "$APP_CONTENTS/Frameworks/Syphon.framework"
+            fi
+          fi
+
   CameraExtension:
     type: system-extension
     platform: macOS

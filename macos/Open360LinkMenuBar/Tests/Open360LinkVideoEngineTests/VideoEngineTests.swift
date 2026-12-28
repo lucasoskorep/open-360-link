@@ -995,4 +995,141 @@ final class VideoEngineTests: XCTestCase {
         XCTAssertTrue(postCollector.storageModes.allSatisfy { $0 == .shared })
         XCTAssertTrue(postCollector.hadPixelBuffers.allSatisfy { $0 })
     }
+
+    func testLegacyConfigJSONDecodesWithCreativeFXDefaults() throws {
+        let legacyJSON = """
+        {
+          "captureProfile": "metalfx1080p60To4K",
+          "wireFormatPreference": "auto2vuy",
+          "primaryMattingEngine": "hybridRVMVisionFG",
+          "secondaryMattingEngine": "off",
+          "backgroundStyle": { "kind": "depthBokeh" },
+          "blurIntensity": 0.78,
+          "guidedFilterEnabled": true,
+          "guidedKernelDiameter": 9,
+          "guidedEpsilon": 0.002,
+          "temporalEMAEnabled": true,
+          "spillRemovalEnabled": true,
+          "spillStrength": 0.75,
+          "rimLightStrength": 0.15,
+          "lowLightDenoiseEnabled": false,
+          "denoiseStrength": 0.35,
+          "skinRetouchEnabled": false,
+          "skinRetouchStrength": 0.25,
+          "sharpenAmount": 0.22,
+          "lutChoice": { "kind": "naturalClean" },
+          "comparisonMode": "processed",
+          "splitPosition": 0.5,
+          "depthUpdateInterval": 3,
+          "faceMaskUpdateInterval": 3
+        }
+        """
+        let decoded = try JSONDecoder().decode(VideoPipelineConfig.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.captureProfile, .metalfx1080p60To4K)
+        XCTAssertEqual(decoded.creativeFXMode, .off)
+        XCTAssertEqual(decoded.creativeFXPalette, .cyberpunkSpectrum)
+        XCTAssertEqual(decoded.creativeFXBackdropMode, .darkVoid)
+        XCTAssertEqual(decoded.creativeFXTrailDecay, 0.84, accuracy: 0.001)
+    }
+
+    func testCreativeFXModesAndTransparentAlphaOutput() throws {
+        let pipeline = try makePipeline()
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let engine: MattingEngineChoice = MattingEngineChoice.visionForegroundInstance.isAvailable
+            ? .visionForegroundInstance
+            : (MattingEngineChoice.rvm512x288.isAvailable ? .rvm512x288 : .visionFast)
+
+        for mode in [CreativeFXMode.neonFringeTrail, .silhouetteEcho, .rgbMotionSplit] {
+            pipeline.resetState()
+            let cfg = VideoPipelineConfig(
+                captureProfile: .smooth1080p60,
+                primaryMattingEngine: engine,
+                backgroundStyle: .none,
+                guidedFilterEnabled: false,
+                temporalEMAEnabled: false,
+                spillRemovalEnabled: false,
+                sharpenAmount: 0,
+                lutChoice: .none,
+                comparisonMode: .processed,
+                creativeFXMode: mode,
+                creativeFXPalette: .cyberpunkSpectrum,
+                creativeFXBackdropMode: .transparentAlpha,
+                creativeFXTrailDecay: 0.86,
+                creativeFXOutlineWidth: 4.0,
+                creativeFXGlowStrength: 0.8
+            )
+
+            var lastOut: ProcessedFrameOutput?
+            for idx in 0..<4 {
+                let pb = try gen.makeFrame(frameIndex: idx * 3)
+                lastOut = try pipeline.processPixelBuffer(pb, config: cfg, presentationTime: CMTime(value: Int64(idx), timescale: 60))
+            }
+            let out = try XCTUnwrap(lastOut)
+            XCTAssertNotNil(out.pixelBuffer)
+            let w = out.texture.width
+            let h = out.texture.height
+            var raw = [UInt16](repeating: 0, count: w * h * 4)
+            out.texture.getBytes(&raw, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+            var minA: Float = 1.0
+            var maxA: Float = 0.0
+            var anyFiniteError = false
+            for i in stride(from: 0, to: raw.count, by: 4) {
+                let r = Float(Float16(bitPattern: raw[i]))
+                let g = Float(Float16(bitPattern: raw[i + 1]))
+                let b = Float(Float16(bitPattern: raw[i + 2]))
+                let a = Float(Float16(bitPattern: raw[i + 3]))
+                if !r.isFinite || !g.isFinite || !b.isFinite || !a.isFinite {
+                    anyFiniteError = true
+                    break
+                }
+                if a < minA { minA = a }
+                if a > maxA { maxA = a }
+            }
+            XCTAssertFalse(anyFiniteError, "Mode \(mode) produced non-finite pixel")
+            XCTAssertLessThan(minA, 0.2, "Mode \(mode) transparent background alpha should approach 0 (got \(minA))")
+            XCTAssertGreaterThan(maxA, 0.5, "Mode \(mode) subject/FX alpha should be > 0.5 (got \(maxA))")
+        }
+    }
+
+    func testSyphonMetalPublisherZeroCopyFramePublish() throws {
+        guard SyphonMetalPublisher.isFrameworkAvailable else {
+            throw XCTSkip("Syphon.framework not available on this host")
+        }
+        let pipeline = try makePipeline()
+        let publisher = SyphonMetalPublisher(serverName: "Open 360 Link UnitTest (Alpha)")
+        defer { publisher.stop() }
+
+        XCTAssertTrue(publisher.setEnabled(true, device: pipeline.device), "Syphon server failed to start: \(publisher.lastError ?? "nil")")
+        XCTAssertTrue(publisher.isActive)
+
+        let gen = SyntheticFrameGenerator(width: 640, height: 360)
+        let cfg = VideoPipelineConfig(
+            captureProfile: .smooth1080p60,
+            primaryMattingEngine: .visionFast,
+            backgroundStyle: .none,
+            guidedFilterEnabled: false,
+            temporalEMAEnabled: false,
+            spillRemovalEnabled: false,
+            sharpenAmount: 0,
+            lutChoice: .none,
+            comparisonMode: .processed,
+            creativeFXMode: .neonFringeTrail,
+            creativeFXPalette: .electricCyanPink,
+            creativeFXBackdropMode: .transparentAlpha
+        )
+
+        for idx in 0..<3 {
+            let pb = try gen.makeFrame(frameIndex: idx)
+            let out = try pipeline.processPixelBuffer(
+                pb,
+                config: cfg,
+                presentationTime: CMTime(value: Int64(idx), timescale: 60),
+                metalSink: publisher
+            )
+            XCTAssertNotNil(out.pixelBuffer)
+        }
+        XCTAssertEqual(publisher.framesPublished, 3)
+        XCTAssertNil(publisher.lastError)
+    }
 }

@@ -231,6 +231,93 @@ public enum PreviewComparisonMode: String, CaseIterable, Codable, Sendable, Iden
     }
 }
 
+/// Creative edge-tracking and motion-trail overlay modes for streaming (Twitch / Kick / OBS).
+public enum CreativeFXMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case off
+    case neonFringeTrail
+    case silhouetteEcho
+    case rgbMotionSplit
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .neonFringeTrail: return "Neon Fringe Trail"
+        case .silhouetteEcho: return "Silhouette Echo"
+        case .rgbMotionSplit: return "RGB Motion Split"
+        }
+    }
+
+    var shaderModeIndex: Int32 {
+        switch self {
+        case .off: return 0
+        case .neonFringeTrail: return 1
+        case .silhouetteEcho: return 2
+        case .rgbMotionSplit: return 3
+        }
+    }
+}
+
+/// Color palette for Creative FX edge glow and motion trails.
+public enum CreativeFXPalette: String, CaseIterable, Codable, Sendable, Identifiable {
+    case cyberpunkSpectrum
+    case electricCyanPink
+    case goldFire
+    case thermalPredator
+    case matrixEmerald
+    case vaporwave
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .cyberpunkSpectrum: return "Cyberpunk Spectrum"
+        case .electricCyanPink: return "Electric Cyan / Pink"
+        case .goldFire: return "Gold / Fire"
+        case .thermalPredator: return "Thermal Predator"
+        case .matrixEmerald: return "Matrix Emerald"
+        case .vaporwave: return "Vaporwave"
+        }
+    }
+
+    var shaderIndex: Int32 {
+        switch self {
+        case .cyberpunkSpectrum: return 0
+        case .electricCyanPink: return 1
+        case .goldFire: return 2
+        case .thermalPredator: return 3
+        case .matrixEmerald: return 4
+        case .vaporwave: return 5
+        }
+    }
+}
+
+/// Backdrop compositing mode when Creative FX is active (or transparent cutout for OBS Syphon).
+public enum CreativeFXBackdropMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case darkVoid
+    case keepBackground
+    case transparentAlpha
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .darkVoid: return "Dark Void"
+        case .keepBackground: return "Keep Room / Bokeh"
+        case .transparentAlpha: return "Transparent (OBS Syphon)"
+        }
+    }
+
+    var shaderIndex: Int32 {
+        switch self {
+        case .darkVoid: return 0
+        case .keepBackground: return 1
+        case .transparentAlpha: return 2
+        }
+    }
+}
+
 /// Built-in or user-supplied 3D `.cube` color grading LUT.
 public enum CubeLUTChoice: Equatable, Hashable, Codable, Sendable {
     case none
@@ -317,6 +404,14 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
     public var comparisonMode: PreviewComparisonMode
     public var splitPosition: Float
 
+    // Creative Streaming FX (edge-tracking aura, silhouette echo, RGB motion trails)
+    public var creativeFXMode: CreativeFXMode
+    public var creativeFXPalette: CreativeFXPalette
+    public var creativeFXBackdropMode: CreativeFXBackdropMode
+    public var creativeFXTrailDecay: Float
+    public var creativeFXOutlineWidth: Float
+    public var creativeFXGlowStrength: Float
+
     // Inference cadence
     public var depthUpdateInterval: Int
     public var faceMaskUpdateInterval: Int
@@ -345,6 +440,12 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         lutChoice: CubeLUTChoice = .naturalClean,
         comparisonMode: PreviewComparisonMode = .processed,
         splitPosition: Float = 0.5,
+        creativeFXMode: CreativeFXMode = .off,
+        creativeFXPalette: CreativeFXPalette = .cyberpunkSpectrum,
+        creativeFXBackdropMode: CreativeFXBackdropMode = .darkVoid,
+        creativeFXTrailDecay: Float = 0.84,
+        creativeFXOutlineWidth: Float = 4.0,
+        creativeFXGlowStrength: Float = 0.78,
         depthUpdateInterval: Int = 3,
         faceMaskUpdateInterval: Int = 3
     ) {
@@ -369,8 +470,48 @@ public struct VideoPipelineConfig: Equatable, Codable, Sendable {
         self.lutChoice = lutChoice
         self.comparisonMode = comparisonMode
         self.splitPosition = splitPosition
+        self.creativeFXMode = creativeFXMode
+        self.creativeFXPalette = creativeFXPalette
+        self.creativeFXBackdropMode = creativeFXBackdropMode
+        self.creativeFXTrailDecay = creativeFXTrailDecay
+        self.creativeFXOutlineWidth = creativeFXOutlineWidth
+        self.creativeFXGlowStrength = creativeFXGlowStrength
         self.depthUpdateInterval = max(1, depthUpdateInterval)
         self.faceMaskUpdateInterval = max(1, faceMaskUpdateInterval)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let d = VideoPipelineConfig.default
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.captureProfile = try c.decodeIfPresent(CaptureProfile.self, forKey: .captureProfile) ?? d.captureProfile
+        self.wireFormatPreference = try c.decodeIfPresent(WireFormatPreference.self, forKey: .wireFormatPreference) ?? d.wireFormatPreference
+        self.primaryMattingEngine = try c.decodeIfPresent(MattingEngineChoice.self, forKey: .primaryMattingEngine) ?? d.primaryMattingEngine
+        self.secondaryMattingEngine = try c.decodeIfPresent(MattingEngineChoice.self, forKey: .secondaryMattingEngine) ?? d.secondaryMattingEngine
+        self.backgroundStyle = try c.decodeIfPresent(BackgroundStyle.self, forKey: .backgroundStyle) ?? d.backgroundStyle
+        self.blurIntensity = try c.decodeIfPresent(Float.self, forKey: .blurIntensity) ?? d.blurIntensity
+        self.guidedFilterEnabled = try c.decodeIfPresent(Bool.self, forKey: .guidedFilterEnabled) ?? d.guidedFilterEnabled
+        self.guidedKernelDiameter = try c.decodeIfPresent(Int.self, forKey: .guidedKernelDiameter) ?? d.guidedKernelDiameter
+        self.guidedEpsilon = try c.decodeIfPresent(Float.self, forKey: .guidedEpsilon) ?? d.guidedEpsilon
+        self.temporalEMAEnabled = try c.decodeIfPresent(Bool.self, forKey: .temporalEMAEnabled) ?? d.temporalEMAEnabled
+        self.spillRemovalEnabled = try c.decodeIfPresent(Bool.self, forKey: .spillRemovalEnabled) ?? d.spillRemovalEnabled
+        self.spillStrength = try c.decodeIfPresent(Float.self, forKey: .spillStrength) ?? d.spillStrength
+        self.rimLightStrength = try c.decodeIfPresent(Float.self, forKey: .rimLightStrength) ?? d.rimLightStrength
+        self.lowLightDenoiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .lowLightDenoiseEnabled) ?? d.lowLightDenoiseEnabled
+        self.denoiseStrength = try c.decodeIfPresent(Float.self, forKey: .denoiseStrength) ?? d.denoiseStrength
+        self.skinRetouchEnabled = try c.decodeIfPresent(Bool.self, forKey: .skinRetouchEnabled) ?? d.skinRetouchEnabled
+        self.skinRetouchStrength = try c.decodeIfPresent(Float.self, forKey: .skinRetouchStrength) ?? d.skinRetouchStrength
+        self.sharpenAmount = try c.decodeIfPresent(Float.self, forKey: .sharpenAmount) ?? d.sharpenAmount
+        self.lutChoice = try c.decodeIfPresent(CubeLUTChoice.self, forKey: .lutChoice) ?? d.lutChoice
+        self.comparisonMode = try c.decodeIfPresent(PreviewComparisonMode.self, forKey: .comparisonMode) ?? d.comparisonMode
+        self.splitPosition = try c.decodeIfPresent(Float.self, forKey: .splitPosition) ?? d.splitPosition
+        self.creativeFXMode = try c.decodeIfPresent(CreativeFXMode.self, forKey: .creativeFXMode) ?? d.creativeFXMode
+        self.creativeFXPalette = try c.decodeIfPresent(CreativeFXPalette.self, forKey: .creativeFXPalette) ?? d.creativeFXPalette
+        self.creativeFXBackdropMode = try c.decodeIfPresent(CreativeFXBackdropMode.self, forKey: .creativeFXBackdropMode) ?? d.creativeFXBackdropMode
+        self.creativeFXTrailDecay = try c.decodeIfPresent(Float.self, forKey: .creativeFXTrailDecay) ?? d.creativeFXTrailDecay
+        self.creativeFXOutlineWidth = try c.decodeIfPresent(Float.self, forKey: .creativeFXOutlineWidth) ?? d.creativeFXOutlineWidth
+        self.creativeFXGlowStrength = try c.decodeIfPresent(Float.self, forKey: .creativeFXGlowStrength) ?? d.creativeFXGlowStrength
+        self.depthUpdateInterval = max(1, try c.decodeIfPresent(Int.self, forKey: .depthUpdateInterval) ?? d.depthUpdateInterval)
+        self.faceMaskUpdateInterval = max(1, try c.decodeIfPresent(Int.self, forKey: .faceMaskUpdateInterval) ?? d.faceMaskUpdateInterval)
     }
 }
 
@@ -421,6 +562,13 @@ public struct FrameTelemetry: Equatable, Codable, Sendable {
 /// Sink protocol for virtual camera output (Wave 2 `VirtualCameraSinkClient` conforms to this).
 public protocol VideoFrameSink: AnyObject, Sendable {
     func submitFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime)
+}
+
+/// Zero-copy Metal texture sink protocol (used for transparent Syphon output to OBS / Twitch / Kick).
+public protocol MetalTextureSink: AnyObject, Sendable {
+    var isActive: Bool { get }
+    var wantsTransparentAlpha: Bool { get }
+    func publishTexture(_ texture: MTLTexture, on commandBuffer: MTLCommandBuffer)
 }
 
 /// Output bundle returned by `MetalVideoPipeline.processPixelBuffer`.

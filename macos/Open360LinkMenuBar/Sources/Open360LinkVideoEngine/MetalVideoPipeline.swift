@@ -90,6 +90,24 @@ struct TensorPackParams {
     var height: UInt32
 }
 
+private struct TrailUpdateParams {
+    var decay: Float
+    var reset: UInt32
+}
+
+private struct CreativeFXParams {
+    var mode: Int32
+    var palette: Int32
+    var backdropMode: Int32
+    var outlineWidthPx: Float
+    var glowStrength: Float
+}
+
+private struct TransparentOutputParams {
+    var preserveAlphaFromMask: UInt32
+    var premultiply: UInt32
+}
+
 struct HybridFuseParams {
     var dilateRadiusPx: Int32
     var gateLow: Float
@@ -159,6 +177,9 @@ public final class MetalVideoPipeline {
     private let pRGBAToNCHWFloat16: MTLComputePipelineState
     private let pRGBAToBGRADownscale: MTLComputePipelineState
     private let pMaskedDownsample2x: MTLComputePipelineState
+    private let pUpdateAlphaTrail: MTLComputePipelineState
+    private let pCreativeFXComposite: MTLComputePipelineState
+    private let pRGBAToBGRAPreserveAlpha: MTLComputePipelineState
 
     // Backends
     private var primaryBackend: MattingBackend?
@@ -214,8 +235,15 @@ public final class MetalVideoPipeline {
     private var compATex: MTLTexture?
     private var compBTex: MTLTexture?
     private var lutOutTex: MTLTexture?
+    private var fxTrailCurTex: MTLTexture?
+    private var fxTrailPrevTex: MTLTexture?
+    private var fxAlphaLag1Tex: MTLTexture?
+    private var fxAlphaLag2Tex: MTLTexture?
+    private var fxOutTex: MTLTexture?
+    private var syphonOutTex: MTLTexture?
     private var finalABTex: MTLTexture?
     private var scaledOutTex: MTLTexture?
+    private var hasFXTrailHistory: Bool = false
 
     private var guidedFilter: MPSImageGuidedFilter?
     private var guidedDiameter: Int = 0
@@ -283,6 +311,9 @@ public final class MetalVideoPipeline {
         self.pRGBAToNCHWFloat16 = try Self.makePipeline(device: dev, library: library, name: "rgbaTexToNCHWFloat16")
         self.pRGBAToBGRADownscale = try Self.makePipeline(device: dev, library: library, name: "rgbaToBGRADownscale")
         self.pMaskedDownsample2x = try Self.makePipeline(device: dev, library: library, name: "maskedDownsample2x")
+        self.pUpdateAlphaTrail = try Self.makePipeline(device: dev, library: library, name: "updateAlphaTrail")
+        self.pCreativeFXComposite = try Self.makePipeline(device: dev, library: library, name: "creativeFXComposite")
+        self.pRGBAToBGRAPreserveAlpha = try Self.makePipeline(device: dev, library: library, name: "rgbaToBGRAPreserveAlpha")
 
         let d1 = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: 1, height: 1, mipmapped: false)
         d1.usage = [.shaderRead]
@@ -335,6 +366,7 @@ public final class MetalVideoPipeline {
         depthBackend.reset()
         faceMaskGenerator.reset()
         hasHistory = false
+        hasFXTrailHistory = false
         lastFrameDims = (0, 0)
     }
 
@@ -343,7 +375,8 @@ public final class MetalVideoPipeline {
         _ pixelBuffer: CVPixelBuffer,
         config: VideoPipelineConfig = .default,
         presentationTime: CMTime = .zero,
-        sink: (any VideoFrameSink)? = nil
+        sink: (any VideoFrameSink)? = nil,
+        metalSink: (any MetalTextureSink)? = nil
     ) throws -> ProcessedFrameOutput {
         lock.lock()
         defer { lock.unlock() }
@@ -353,6 +386,7 @@ public final class MetalVideoPipeline {
             config: config,
             presentationTime: presentationTime,
             sink: sink,
+            metalSink: metalSink,
             slot: 0,
             pipelinedCompletion: nil
         ) else {
@@ -369,6 +403,7 @@ public final class MetalVideoPipeline {
         config: VideoPipelineConfig = .default,
         presentationTime: CMTime = .zero,
         sink: (any VideoFrameSink)? = nil,
+        metalSink: (any MetalTextureSink)? = nil,
         onComplete: @escaping (Result<ProcessedFrameOutput, Error>) -> Void
     ) throws {
         lock.lock()
@@ -390,6 +425,7 @@ public final class MetalVideoPipeline {
             config: config,
             presentationTime: presentationTime,
             sink: sink,
+            metalSink: metalSink,
             slot: slot,
             pipelinedCompletion: onComplete
         )
@@ -401,6 +437,7 @@ public final class MetalVideoPipeline {
         config: VideoPipelineConfig,
         presentationTime: CMTime,
         sink: (any VideoFrameSink)?,
+        metalSink: (any MetalTextureSink)?,
         slot: Int,
         pipelinedCompletion: ((Result<ProcessedFrameOutput, Error>) -> Void)?
     ) throws -> ProcessedFrameOutput? {
@@ -451,6 +488,7 @@ public final class MetalVideoPipeline {
                 slotSemaphores[otherSlot].signal()
             }
             hasHistory = false
+            hasFXTrailHistory = false
             lastFrameDims = (workW, workH)
         }
 
@@ -977,6 +1015,56 @@ public final class MetalVideoPipeline {
             gradedOut = compAOut
         }
 
+        // Stage 6b: Creative Streaming FX (Neon Fringe Trail, Silhouette Echo, RGB Motion Split)
+        let runCreativeFX = (config.creativeFXMode != .off && finalAlphaA != nil)
+        let fxOut: MTLTexture
+        if runCreativeFX, let alphaA = finalAlphaA {
+            fxTrailCurTex = try ensureTex(fxTrailCurTex, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            fxTrailPrevTex = try ensureTex(fxTrailPrevTex, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            fxAlphaLag1Tex = try ensureTex(fxAlphaLag1Tex, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            fxAlphaLag2Tex = try ensureTex(fxAlphaLag2Tex, width: workW, height: workH, format: .r16Float, usage: [.shaderRead, .shaderWrite], storageMode: .private)
+            fxOutTex = try ensureTex(fxOutTex, width: workW, height: workH, format: .rgba16Float, usage: [.shaderRead, .shaderWrite])
+
+            var tp = TrailUpdateParams(
+                decay: config.creativeFXTrailDecay,
+                reset: hasFXTrailHistory ? 0 : 1
+            )
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pUpdateAlphaTrail,
+                textures: [alphaA, fxTrailPrevTex!, fxTrailCurTex!],
+                bytes: &tp,
+                byteLength: MemoryLayout<TrailUpdateParams>.stride,
+                width: workW,
+                height: workH
+            )
+
+            var fxParams = CreativeFXParams(
+                mode: config.creativeFXMode.shaderModeIndex,
+                palette: config.creativeFXPalette.shaderIndex,
+                backdropMode: config.creativeFXBackdropMode.shaderIndex,
+                outlineWidthPx: config.creativeFXOutlineWidth,
+                glowStrength: config.creativeFXGlowStrength
+            )
+            let lag1 = hasFXTrailHistory ? fxAlphaLag1Tex! : alphaA
+            let lag2 = hasFXTrailHistory ? fxAlphaLag2Tex! : alphaA
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pCreativeFXComposite,
+                textures: [gradedOut, iqTex, alphaA, fxTrailCurTex!, lag1, lag2, fxOutTex!],
+                bytes: &fxParams,
+                byteLength: MemoryLayout<CreativeFXParams>.stride,
+                width: workW,
+                height: workH
+            )
+            fxOut = fxOutTex!
+        } else {
+            fxOut = gradedOut
+            if config.creativeFXMode == .off {
+                hasFXTrailHistory = false
+            }
+        }
+
         // Stage 7: Preview / A/B Comparison compositor (bypass in .processed mode!)
         let abOut: MTLTexture
         if config.comparisonMode != .processed {
@@ -990,8 +1078,8 @@ public final class MetalVideoPipeline {
                 pipeline: pABComparison,
                 textures: [
                     curWorkRawTex,
-                    gradedOut,
-                    needDual ? compBOut : gradedOut,
+                    fxOut,
+                    needDual ? compBOut : fxOut,
                     finalAlphaA ?? dummySingleTex,
                     finalABTex!,
                 ],
@@ -1002,7 +1090,7 @@ public final class MetalVideoPipeline {
             )
             abOut = finalABTex!
         } else {
-            abOut = gradedOut
+            abOut = fxOut
         }
 
         // Stage 8: Optional MetalFX 1080p -> 4K upscale
@@ -1033,7 +1121,7 @@ public final class MetalVideoPipeline {
 
         // Update history textures only when consumed
         let needEMAState = config.temporalEMAEnabled && (finalAlphaA != nil || finalAlphaB != nil)
-        if runDenoise || needEMAState {
+        if runDenoise || needEMAState || runCreativeFX {
             if let blit = cmd.makeBlitCommandEncoder() {
                 if runDenoise {
                     blit.copy(from: denoisedTex!, to: prevDenoisedTex!)
@@ -1047,8 +1135,67 @@ public final class MetalVideoPipeline {
                         blit.copy(from: b, to: prevAlphaB!)
                     }
                 }
+                if runCreativeFX, let a = finalAlphaA,
+                   let trailCur = fxTrailCurTex, let trailPrev = fxTrailPrevTex,
+                   let lag1 = fxAlphaLag1Tex, let lag2 = fxAlphaLag2Tex {
+                    blit.copy(from: trailCur, to: trailPrev)
+                    if hasFXTrailHistory {
+                        blit.copy(from: lag1, to: lag2)
+                    } else {
+                        blit.copy(from: a, to: lag2)
+                    }
+                    blit.copy(from: a, to: lag1)
+                }
                 blit.endEncoding()
             }
+        }
+        if runCreativeFX {
+            hasFXTrailHistory = true
+        }
+
+        // Zero-copy Metal texture output (Syphon transparent alpha for OBS / Twitch / Kick)
+        if let mSink = metalSink, mSink.isActive {
+            let sTex = try ensureTex(
+                syphonOutTex,
+                width: outW,
+                height: outH,
+                format: .bgra8Unorm,
+                usage: [.shaderRead, .shaderWrite],
+                storageMode: .private
+            )
+            syphonOutTex = sTex
+            // If Creative FX is in transparentAlpha mode, finalRenderTex.a already contains subject + neon trails.
+            // Otherwise if Syphon wants transparent cutout and we have a matte, attach finalAlphaA directly.
+            let fxHasOwnAlpha = runCreativeFX && (config.creativeFXBackdropMode == .transparentAlpha) && (config.comparisonMode == .processed)
+            let isUpscaled = (outW != workW || outH != workH)
+            let alphaMode: UInt32
+            let alphaSourceTex: MTLTexture
+            if fxHasOwnAlpha {
+                // MetalFX spatial upscaling ignores alpha, so sample fxOut.a bilinearly when upscaled.
+                alphaMode = isUpscaled ? 2 : 0
+                alphaSourceTex = fxOut
+            } else if mSink.wantsTransparentAlpha && finalAlphaA != nil && config.comparisonMode == .processed {
+                alphaMode = 1
+                alphaSourceTex = finalAlphaA!
+            } else {
+                alphaMode = 0
+                alphaSourceTex = dummySingleTex
+            }
+            let syphonFinalSrc: MTLTexture = (alphaMode == 1 && !isUpscaled) ? iqTex : finalRenderTex
+            var tParams = TransparentOutputParams(
+                preserveAlphaFromMask: alphaMode,
+                premultiply: 0
+            )
+            encode2D(
+                commandBuffer: cmd,
+                pipeline: pRGBAToBGRAPreserveAlpha,
+                textures: [syphonFinalSrc, alphaSourceTex, sTex],
+                bytes: &tParams,
+                byteLength: MemoryLayout<TransparentOutputParams>.stride,
+                width: outW,
+                height: outH
+            )
+            mSink.publishTexture(sTex, on: cmd)
         }
 
         // Export to IOSurface-backed BGRA CVPixelBuffer for sink / recorder
@@ -1522,10 +1669,10 @@ public final class MetalVideoPipeline {
 
         if config.temporalEMAEnabled {
             var tp = TemporalEMAParams(
-                staticWeight: 0.25,
-                motionWeight: 0.92,
-                lowMotionThreshold: 0.015,
-                highMotionThreshold: 0.12,
+                staticWeight: 0.28,
+                motionWeight: 0.96,
+                lowMotionThreshold: 0.012,
+                highMotionThreshold: 0.08,
                 reset: hasHistory ? 0 : 1
             )
             encode2D(
